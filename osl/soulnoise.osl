@@ -1,0 +1,1276 @@
+// ============================================================================
+// SOULNOISE v1.0 OSL SHADER ENGINE (Karma CPU / MaterialX / Arnold / RenderMan)
+// ============================================================================
+// 100% 35-Pattern Parity with Copernicus OpenCL & SOP VEX:
+// - Bitwise Integer PCG2D/PCG3D/PCG4D Hashing
+// - Chain-Rule Analytical Derivatives & Worley/Gabor/SparseConv Gradients
+// - Smooth C^inf Orbital Worley 4D & Isotropic 3D Gaseous Curl
+// - Spectral Filter-Width Anti-Aliasing (filterwidth)
+// - Dual-Rest Blending, Triplanar Projection, 4D Torus & Circular Time Loop
+// - Analytical Surface Normal Perturbation (No calculatenormal())
+// - Full Maxon Post-Processing & 7 Range Mapping Modes
+// ============================================================================
+
+#include <stdosl.h>
+
+#define SN_PI  3.14159265358979323846
+#define SN_TAU 6.28318530717958647692
+#define SN_INV_2POW32 (1.0 / 4294967296.0)
+
+// ----------------------------------------------------------------------------
+// 1. BITWISE INTEGER PCG HASH FUNCTIONS (Zero Float Precision Drift)
+// ----------------------------------------------------------------------------
+
+float sn_fract(float x) { return x - floor(x); }
+vector sn_fract3(vector p) { return vector(p[0] - floor(p[0]), p[1] - floor(p[1]), p[2] - floor(p[2])); }
+
+// Convert 32-bit signed int bit-pattern to [0.0, 1.0) matching unsigned uint * 2^-32
+float sn_u32_to_float(int h) {
+    float f = float(h) * SN_INV_2POW32;
+    return (h < 0) ? (f + 1.0) : f;
+}
+
+// 2D Bitwise PCG Hash
+void sn_pcg2d(int vx_in, int vy_in, int seed, output int out_x, output int out_y) {
+    int vx = vx_in + (seed * 747796405 + 0xAC564B05);
+    int vy = vy_in + (seed * 1664525   + 1013904223);
+    vx = vx * 1664525 + 1013904223;
+    vy = vy * 1664525 + 1013904223;
+    vx += vy * 1664525;
+    vy += vx * 1664525;
+    vx ^= ((vx >> 16) & 0xFFFF);
+    vy ^= ((vy >> 16) & 0xFFFF);
+    vx += vy * 1664525;
+    vy += vx * 1664525;
+    vx ^= ((vx >> 16) & 0xFFFF);
+    vy ^= ((vy >> 16) & 0xFFFF);
+    out_x = vx;
+    out_y = vy;
+}
+
+// 3D Bitwise PCG Hash
+void sn_pcg3d(int vx_in, int vy_in, int vz_in, int seed,
+              output int out_x, output int out_y, output int out_z) {
+    int vx = vx_in + (seed * 747796405  + 0xAC564B05);
+    int vy = vy_in + (seed * 1664525    + 1013904223);
+    int vz = vz_in + (seed * 0x85EBCA77 + 0xC2B2AE3D);
+    vx = vx * 1664525 + 1013904223;
+    vy = vy * 1664525 + 1013904223;
+    vz = vz * 1664525 + 1013904223;
+    vx += vy * vz;
+    vy += vz * vx;
+    vz += vx * vy;
+    vx ^= ((vx >> 16) & 0xFFFF);
+    vy ^= ((vy >> 16) & 0xFFFF);
+    vz ^= ((vz >> 16) & 0xFFFF);
+    vx += vy * vz;
+    vy += vz * vx;
+    vz += vx * vy;
+    out_x = vx;
+    out_y = vy;
+    out_z = vz;
+}
+
+// 4D Bitwise PCG Hash (Jarzynski & Olano)
+void sn_pcg4d(int vx_in, int vy_in, int vz_in, int vw_in, int seed,
+              output int out_x, output int out_y, output int out_z, output int out_w) {
+    int vx = vx_in + (seed * 747796405  + 0xAC564B05);
+    int vy = vy_in + (seed * 1664525    + 1013904223);
+    int vz = vz_in + (seed * 0x85EBCA77 + 0xC2B2AE3D);
+    int vw = vw_in + (seed * 668265263  + 374761393);
+    vx = vx * 1664525 + 1013904223;
+    vy = vy * 1664525 + 1013904223;
+    vz = vz * 1664525 + 1013904223;
+    vw = vw * 1664525 + 1013904223;
+    vx += vy * vw;
+    vy += vz * vx;
+    vz += vx * vy;
+    vw += vy * vz;
+    vx ^= ((vx >> 16) & 0xFFFF);
+    vy ^= ((vy >> 16) & 0xFFFF);
+    vz ^= ((vz >> 16) & 0xFFFF);
+    vw ^= ((vw >> 16) & 0xFFFF);
+    vx += vy * vw;
+    vy += vz * vx;
+    vz += vx * vy;
+    vw += vy * vz;
+    out_x = vx;
+    out_y = vy;
+    out_z = vz;
+    out_w = vw;
+}
+
+float sn_hash21_seed(float px, float py, int seed) {
+    int hx, hy;
+    sn_pcg2d(int(floor(px)), int(floor(py)), seed, hx, hy);
+    return sn_u32_to_float(hx);
+}
+
+float sn_hash41_seed(vector p, float pw, int seed) {
+    int hx, hy, hz, hw;
+    sn_pcg4d(int(floor(p[0])), int(floor(p[1])), int(floor(p[2])), int(floor(pw)), seed, hx, hy, hz, hw);
+    return sn_u32_to_float(hx);
+}
+
+// ----------------------------------------------------------------------------
+// 2. MATH HELPERS & INTERPOLATION
+// ----------------------------------------------------------------------------
+
+float sn_quintic(float t) {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+float sn_quintic_deriv(float t) {
+    return 30.0 * t * t * (t * (t - 2.0) + 1.0);
+}
+
+float sn_smin_grad(float a, float b, float k, vector grad_a, vector grad_b, output vector out_grad) {
+    float h = clamp(0.5 + 0.5 * (b - a) / max(k, 0.0001), 0.0, 1.0);
+    out_grad = mix(grad_b, grad_a, h);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// ----------------------------------------------------------------------------
+// 3. CORE BASIS FUNCTIONS (With Analytical Derivatives)
+// ----------------------------------------------------------------------------
+
+// 4D Perlin Gradient Noise with Analytical Derivatives
+float sn_perlin4D_grad(vector p, float pw, int seed, output vector out_grad) {
+    int pix = int(floor(p[0]));
+    int piy = int(floor(p[1]));
+    int piz = int(floor(p[2]));
+    int piw = int(floor(pw));
+
+    float pfx = p[0] - float(pix);
+    float pfy = p[1] - float(piy);
+    float pfz = p[2] - float(piz);
+    float pfw = pw   - float(piw);
+
+    float ux = sn_quintic(pfx);
+    float uy = sn_quintic(pfy);
+    float uz = sn_quintic(pfz);
+    float uw = sn_quintic(pfw);
+
+    float dux = sn_quintic_deriv(pfx);
+    float duy = sn_quintic_deriv(pfy);
+    float duz = sn_quintic_deriv(pfz);
+
+    float val = 0.0;
+    float gx_acc = 0.0, gy_acc = 0.0, gz_acc = 0.0;
+
+    for (int i = 0; i < 16; i++) {
+        int cx = i & 1;
+        int cy = (i >> 1) & 1;
+        int cz = (i >> 2) & 1;
+        int cw = (i >> 3) & 1;
+
+        int hx, hy, hz, hw;
+        sn_pcg4d(pix + cx, piy + cy, piz + cz, piw + cw, seed, hx, hy, hz, hw);
+
+        float gx = sn_u32_to_float(hx) * 2.0 - 1.0;
+        float gy = sn_u32_to_float(hy) * 2.0 - 1.0;
+        float gz = sn_u32_to_float(hz) * 2.0 - 1.0;
+        float gw = sn_u32_to_float(hw) * 2.0 - 1.0;
+
+        float dx = pfx - float(cx);
+        float dy = pfy - float(cy);
+        float dz = pfz - float(cz);
+        float dw = pfw - float(cw);
+        float dot_gd = gx * dx + gy * dy + gz * dz + gw * dw;
+
+        float wx = (cx == 1) ? ux : (1.0 - ux);
+        float wy = (cy == 1) ? uy : (1.0 - uy);
+        float wz = (cz == 1) ? uz : (1.0 - uz);
+        float ww = (cw == 1) ? uw : (1.0 - uw);
+
+        float dwx = (cx == 1) ? dux : -dux;
+        float dwy = (cy == 1) ? duy : -duy;
+        float dwz = (cz == 1) ? duz : -duz;
+
+        float yzw_w = wy * wz * ww;
+        float xzw_w = wx * wz * ww;
+        float xyw_w = wx * wy * ww;
+
+        val += dot_gd * wx * yzw_w;
+
+        gx_acc += (gx * wx + dot_gd * dwx) * yzw_w;
+        gy_acc += (gy * wy + dot_gd * dwy) * xzw_w;
+        gz_acc += (gz * wz + dot_gd * dwz) * xyw_w;
+    }
+
+    float scaled = val * 1.5;
+    if (abs(scaled) > 1.0) {
+        out_grad = vector(0.0);
+        return clamp(scaled, -1.0, 1.0);
+    }
+    out_grad = vector(gx_acc * 1.5, gy_acc * 1.5, gz_acc * 1.5);
+    return scaled;
+}
+
+// Scalar 4D Perlin Gradient Noise
+float sn_perlin4D_val(vector p, float pw, int seed) {
+    int pix = int(floor(p[0]));
+    int piy = int(floor(p[1]));
+    int piz = int(floor(p[2]));
+    int piw = int(floor(pw));
+
+    float pfx = p[0] - float(pix);
+    float pfy = p[1] - float(piy);
+    float pfz = p[2] - float(piz);
+    float pfw = pw   - float(piw);
+
+    float ux = sn_quintic(pfx);
+    float uy = sn_quintic(pfy);
+    float uz = sn_quintic(pfz);
+    float uw = sn_quintic(pfw);
+
+    float val = 0.0;
+    for (int i = 0; i < 16; i++) {
+        int cx = i & 1;
+        int cy = (i >> 1) & 1;
+        int cz = (i >> 2) & 1;
+        int cw = (i >> 3) & 1;
+
+        int hx, hy, hz, hw;
+        sn_pcg4d(pix + cx, piy + cy, piz + cz, piw + cw, seed, hx, hy, hz, hw);
+
+        float gx = sn_u32_to_float(hx) * 2.0 - 1.0;
+        float gy = sn_u32_to_float(hy) * 2.0 - 1.0;
+        float gz = sn_u32_to_float(hz) * 2.0 - 1.0;
+        float gw = sn_u32_to_float(hw) * 2.0 - 1.0;
+
+        float dot_gd = gx * (pfx - float(cx)) + gy * (pfy - float(cy)) + gz * (pfz - float(cz)) + gw * (pfw - float(cw));
+
+        float wx = (cx == 1) ? ux : (1.0 - ux);
+        float wy = (cy == 1) ? uy : (1.0 - uy);
+        float wz = (cz == 1) ? uz : (1.0 - uz);
+        float ww = (cw == 1) ? uw : (1.0 - uw);
+
+        val += dot_gd * wx * wy * wz * ww;
+    }
+    return clamp(val * 1.5, -1.0, 1.0);
+}
+
+vector sn_perlin4D_vec3(vector p, float pw, int seed) {
+    return vector(
+        sn_perlin4D_val(p, pw, seed),
+        sn_perlin4D_val(p + vector(31.416, 47.853, 12.793), pw + 5.1, seed),
+        sn_perlin4D_val(p + vector(93.152, 15.731, 68.421), pw + 13.7, seed)
+    );
+}
+
+// 2D Cellular / Worley Basis with Smooth C^inf Orbital Time & Analytical Gradients
+void sn_worley2D_ex(float px, float py, float time_w, int metric, float jitter, float minkowski_p, int seed,
+                    output float out_f1, output float out_f2, output float out_id,
+                    output vector out_g1, output vector out_g2) {
+    int pix = int(floor(px));
+    int piy = int(floor(py));
+    float pfx = px - float(pix);
+    float pfy = py - float(piy);
+
+    float f1 = 1e10, f2 = 1e10;
+    float best_id = 0.0;
+    vector g1 = vector(0.0);
+    vector g2 = vector(0.0);
+
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            int hx, hy, hz, hw;
+            sn_pcg4d(pix + x, piy + y, 0, 0, seed, hx, hy, hz, hw);
+            float h0x = sn_u32_to_float(hx);
+            float h0y = sn_u32_to_float(hy);
+            float h0z = sn_u32_to_float(hz);
+            float h0w = sn_u32_to_float(hw);
+
+            float rnd_x = 0.5 + 0.45 * sin(h0x * SN_TAU + time_w * (0.5 + h0z * 0.5));
+            float rnd_y = 0.5 + 0.45 * sin(h0y * SN_TAU + time_w * (0.5 + h0w * 0.5));
+
+            float feat_x = float(x) + mix(0.5, rnd_x, jitter);
+            float feat_y = float(y) + mix(0.5, rnd_y, jitter);
+
+            float dx = pfx - feat_x;
+            float dy = pfy - feat_y;
+            float adx = abs(dx);
+            float ady = abs(dy);
+            float sx = (dx >= 0.0) ? 1.0 : -1.0;
+            float sy = (dy >= 0.0) ? 1.0 : -1.0;
+
+            float dist = 0.0;
+            float gx = 0.0, gy = 0.0;
+
+            if (metric == 0) {
+                dist = sqrt(dx * dx + dy * dy);
+                float inv_d = 1.0 / max(dist, 1e-5);
+                gx = dx * inv_d;
+                gy = dy * inv_d;
+            } else if (metric == 1) {
+                dist = dx * dx + dy * dy;
+                gx = 2.0 * dx;
+                gy = 2.0 * dy;
+            } else if (metric == 2) {
+                dist = adx + ady;
+                gx = sx;
+                gy = sy;
+            } else if (metric == 3) {
+                if (adx >= ady) {
+                    dist = adx;
+                    gx = sx;
+                    gy = 0.0;
+                } else {
+                    dist = ady;
+                    gx = 0.0;
+                    gy = sy;
+                }
+            } else {
+                float mp = max(minkowski_p, 0.1);
+                dist = pow(pow(adx, mp) + pow(ady, mp), 1.0 / mp);
+                float inv_d = 1.0 / max(dist, 1e-5);
+                gx = pow(adx * inv_d, mp - 1.0) * sx;
+                gy = pow(ady * inv_d, mp - 1.0) * sy;
+            }
+
+            vector grad3 = vector(gx, gy, 0.0);
+
+            if (dist < f1) {
+                f2 = f1;
+                g2 = g1;
+                f1 = dist;
+                g1 = grad3;
+                best_id = h0w;
+            } else if (dist < f2) {
+                f2 = dist;
+                g2 = grad3;
+            }
+        }
+    }
+
+    out_f1 = f1;
+    out_f2 = f2;
+    out_id = best_id;
+    out_g1 = g1;
+    out_g2 = g2;
+}
+
+// 4D Cellular / Worley Basis (3D space + Smooth C^inf Orbital Time W)
+void sn_worley4D_ex(vector p, float pw, int metric, float jitter, float minkowski_p, int seed,
+                    output float out_f1, output float out_f2, output float out_id,
+                    output vector out_g1, output vector out_g2) {
+    int pix = int(floor(p[0]));
+    int piy = int(floor(p[1]));
+    int piz = int(floor(p[2]));
+    vector pf = p - vector(float(pix), float(piy), float(piz));
+
+    float f1 = 1e10, f2 = 1e10;
+    float best_id = 0.0;
+    vector g1 = vector(0.0);
+    vector g2 = vector(0.0);
+
+    for (int z = -1; z <= 1; z++) {
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                int hx, hy, hz, hw;
+                sn_pcg4d(pix + x, piy + y, piz + z, 0, seed, hx, hy, hz, hw);
+                float h0x = sn_u32_to_float(hx);
+                float h0y = sn_u32_to_float(hy);
+                float h0z = sn_u32_to_float(hz);
+                float h0w = sn_u32_to_float(hw);
+
+                vector rnd = vector(
+                    0.5 + 0.45 * sin(h0x * SN_TAU + pw * (0.5 + h0w * 0.5)),
+                    0.5 + 0.45 * sin(h0y * SN_TAU + pw * (0.5 + h0z * 0.5)),
+                    0.5 + 0.45 * sin(h0z * SN_TAU + pw * (0.5 + h0x * 0.5))
+                );
+                vector feat = vector(float(x), float(y), float(z)) + mix(vector(0.5), rnd, jitter);
+
+                vector d = pf - feat;
+                vector ad = abs(d);
+                float sx = (d[0] >= 0.0) ? 1.0 : -1.0;
+                float sy = (d[1] >= 0.0) ? 1.0 : -1.0;
+                float sz = (d[2] >= 0.0) ? 1.0 : -1.0;
+
+                float dist = 0.0;
+                vector grad3 = vector(0.0);
+
+                if (metric == 0) {
+                    dist = length(d);
+                    grad3 = d / max(dist, 1e-5);
+                } else if (metric == 1) {
+                    dist = dot(d, d);
+                    grad3 = 2.0 * d;
+                } else if (metric == 2) {
+                    dist = ad[0] + ad[1] + ad[2];
+                    grad3 = vector(sx, sy, sz);
+                } else if (metric == 3) {
+                    if (ad[0] >= ad[1] && ad[0] >= ad[2]) {
+                        dist = ad[0];
+                        grad3 = vector(sx, 0.0, 0.0);
+                    } else if (ad[1] >= ad[2]) {
+                        dist = ad[1];
+                        grad3 = vector(0.0, sy, 0.0);
+                    } else {
+                        dist = ad[2];
+                        grad3 = vector(0.0, 0.0, sz);
+                    }
+                } else {
+                    float mp = max(minkowski_p, 0.1);
+                    dist = pow(pow(ad[0], mp) + pow(ad[1], mp) + pow(ad[2], mp), 1.0 / mp);
+                    float inv_d = 1.0 / max(dist, 1e-5);
+                    grad3 = vector(
+                        pow(ad[0] * inv_d, mp - 1.0) * sx,
+                        pow(ad[1] * inv_d, mp - 1.0) * sy,
+                        pow(ad[2] * inv_d, mp - 1.0) * sz
+                    );
+                }
+
+                if (dist < f1) {
+                    f2 = f1;
+                    g2 = g1;
+                    f1 = dist;
+                    g1 = grad3;
+                    best_id = h0w;
+                } else if (dist < f2) {
+                    f2 = dist;
+                    g2 = grad3;
+                }
+            }
+        }
+    }
+
+    out_f1 = f1;
+    out_f2 = f2;
+    out_id = best_id;
+    out_g1 = g1;
+    out_g2 = g2;
+}
+
+// Sparse Convolution Basis with Analytical Gradient
+float sn_sparse_conv4D_grad(vector p, float pw, int is_2d, int seed, output vector out_grad) {
+    int pix = int(floor(p[0]));
+    int piy = int(floor(p[1]));
+    int piz = int(floor(p[2]));
+    vector pf = p - vector(float(pix), float(piy), float(piz));
+
+    float sum = 0.0;
+    float w_sum = 0.0;
+    vector grad_sum = vector(0.0);
+    vector grad_w = vector(0.0);
+
+    int z_min = is_2d ? 0 : -1;
+    int z_max = is_2d ? 0 : 1;
+
+    for (int z = z_min; z <= z_max; z++) {
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                int hx, hy, hz, hw;
+                sn_pcg4d(pix + x, piy + y, piz + z, 0, seed, hx, hy, hz, hw);
+                float h0x = sn_u32_to_float(hx);
+                float h0y = sn_u32_to_float(hy);
+                float h0z = sn_u32_to_float(hz);
+                float h0w = sn_u32_to_float(hw);
+
+                vector pos = vector(
+                    float(x) + (0.5 + 0.45 * sin(h0x * SN_TAU + pw * (0.5 + h0w * 0.5))),
+                    float(y) + (0.5 + 0.45 * sin(h0y * SN_TAU + pw * (0.5 + h0z * 0.5))),
+                    float(z) + (0.5 + 0.45 * sin(h0z * SN_TAU + pw * (0.5 + h0x * 0.5)))
+                );
+                if (is_2d) pos[2] = 0.0;
+
+                float amp = h0w * 2.0 - 1.0;
+                vector d = pf - pos;
+                if (is_2d) d[2] = 0.0;
+
+                float r2 = dot(d, d);
+                if (r2 < 1.0) {
+                    float one_minus_r2 = 1.0 - r2;
+                    float filt = one_minus_r2 * one_minus_r2 * one_minus_r2;
+                    vector d_filt = (-6.0 * one_minus_r2 * one_minus_r2) * d;
+
+                    sum += amp * filt;
+                    grad_sum += amp * d_filt;
+                    w_sum += filt;
+                    grad_w += d_filt;
+                }
+            }
+        }
+    }
+
+    if (w_sum > 0.0001) {
+        out_grad = 0.5 * (w_sum * grad_sum - sum * grad_w) / (w_sum * w_sum);
+        return (sum / w_sum) * 0.5 + 0.5;
+    }
+    out_grad = vector(0.0);
+    return 0.5;
+}
+
+// Procedural Gabor / Phasor Kernel with Independent 4D Hash Phase & Analytical Gradient
+float sn_gabor_grad(vector p, vector dir, float freq, float aniso, float time_w, int is_2d, int seed, output vector out_grad) {
+    int pix = int(floor(p[0]));
+    int piy = int(floor(p[1]));
+    int piz = int(floor(p[2]));
+    vector pf = p - vector(float(pix), float(piy), float(piz));
+
+    float sum = 0.0;
+    float total_w = 0.0;
+    vector grad_sum = vector(0.0);
+    vector grad_w = vector(0.0);
+
+    vector udir = dir;
+    if (is_2d) udir[2] = 0.0;
+    float dir_len = length(udir);
+    udir = (dir_len > 1e-5) ? (udir / dir_len) : vector(1.0, 0.0, 0.0);
+
+    int z_min = is_2d ? 0 : -1;
+    int z_max = is_2d ? 0 : 1;
+
+    float k_gauss = -SN_PI * aniso;
+    float k_wave  = SN_TAU * freq;
+
+    for (int z = z_min; z <= z_max; z++) {
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                int hx, hy, hz, hw;
+                sn_pcg4d(pix + x, piy + y, piz + z, 0, seed, hx, hy, hz, hw);
+                vector h_xyz = vector(sn_u32_to_float(hx), sn_u32_to_float(hy), sn_u32_to_float(hz));
+                float h_phase = sn_u32_to_float(hw);
+
+                vector d = pf - (vector(float(x), float(y), float(z)) + h_xyz);
+                if (is_2d) d[2] = 0.0;
+
+                float r2 = dot(d, d);
+                if (r2 < 1.0) {
+                    float gaussian = exp(k_gauss * r2);
+                    float theta = k_wave * dot(d, udir) + h_phase * SN_TAU + time_w;
+                    float wave = cos(theta);
+                    float swave = sin(theta);
+
+                    vector dg = (2.0 * k_gauss * gaussian) * d;
+                    vector dw = (-k_wave * swave) * udir;
+
+                    sum += gaussian * wave;
+                    grad_sum += dg * wave + gaussian * dw;
+                    total_w += gaussian;
+                    grad_w += dg;
+                }
+            }
+        }
+    }
+
+    if (total_w > 0.0001) {
+        out_grad = 0.5 * (total_w * grad_sum - sum * grad_w) / (total_w * total_w);
+        return (sum / total_w) * 0.5 + 0.5;
+    }
+    out_grad = vector(0.0);
+    return 0.5;
+}
+
+// Divergence-Free Curl Noise
+float sn_curl_noise3D(vector p, float pw, int seed, output vector out_curl) {
+    vector gx, gy, gz;
+    sn_perlin4D_grad(p, pw, seed, gx);
+    sn_perlin4D_grad(p + vector(31.41, 47.85, 12.79), pw, seed, gy);
+    sn_perlin4D_grad(p + vector(93.15, 15.73, 68.42), pw, seed, gz);
+
+    out_curl = vector(gz[1] - gy[2], gx[2] - gz[0], gy[0] - gx[1]);
+    return clamp(length(out_curl) * 0.5, 0.0, 1.0);
+}
+
+float sn_curl_noise2D(vector p, float pw, int seed, output vector out_curl) {
+    vector gx;
+    sn_perlin4D_grad(p, pw, seed, gx);
+    out_curl = vector(gx[1], -gx[0], 0.0);
+    return clamp(hypot(out_curl[0], out_curl[1]) * 0.7071, 0.0, 1.0);
+}
+
+// ----------------------------------------------------------------------------
+// 4. MASTER 35-PATTERN EVALUATOR (With Chain-Rule Gradients & AA)
+// ----------------------------------------------------------------------------
+
+float evaluate_soulnoise(
+    int type,
+    vector p_in,
+    float pw_in,
+    float octaves_f,
+    float lacunarity,
+    float gain,
+    vector sub_offset,
+    int metric,
+    float jitter,
+    float minkowski_p,
+    float self_warp,
+    vector gabor_dir,
+    float gabor_aniso,
+    int voronoi_mode,
+    int is_2d,
+    int seed,
+    float filter_width,
+    output vector out_grad
+) {
+    vector p = p_in;
+    float pw = pw_in;
+
+    // Pre-Domain Self-Warp
+    if (self_warp > 0.0001) {
+        vector wv = sn_perlin4D_vec3(p * 0.5, pw * 0.5, seed);
+        if (is_2d) {
+            p[0] += wv[0] * self_warp;
+            p[1] += wv[1] * self_warp;
+        } else {
+            p += wv * self_warp;
+        }
+    }
+
+    int max_oct = clamp(int(ceil(octaves_f)), 1, 16);
+    float last_oct_weight = sn_fract(octaves_f);
+    if (last_oct_weight < 0.0001) last_oct_weight = 1.0;
+
+    // --- CATEGORY A: LATTICE & VALUE NOISES (Single-Octave) ---
+    if (type == 0) { // 00: Standard Perlin
+        vector ng;
+        float n = sn_perlin4D_grad(p, pw, seed, ng);
+        if (is_2d) ng[2] = 0.0;
+        out_grad = ng * 0.5;
+        return n * 0.5 + 0.5;
+    }
+    if (type == 1) { // 01: Box Noise (With Smooth Micro-Bevel Edge Gradient)
+        float v = is_2d ? sn_hash21_seed(p[0], p[1], seed) : sn_hash41_seed(p, pw, seed);
+        float bw = clamp(max(filter_width, 0.02), 0.005, 0.25);
+        vector grad = vector(0.0);
+        if (is_2d) {
+            float pfx = sn_fract(p[0]);
+            float pfy = sn_fract(p[1]);
+            float dx = min(pfx, 1.0 - pfx);
+            float dy = min(pfy, 1.0 - pfy);
+            float edge = min(dx, dy);
+            float bevel = smoothstep(bw, 0.0, edge) * 0.5;
+            float v_out = mix(v, 0.0, bevel);
+            if (edge > 0.0 && edge < bw) {
+                float t = (bw - edge) / bw;
+                float d_bevel = -(6.0 * t * (1.0 - t)) / bw * 0.5;
+                float d_v = -v * d_bevel;
+                if (dx <= dy) grad[0] = d_v * ((pfx < 0.5) ? 1.0 : -1.0);
+                else          grad[1] = d_v * ((pfy < 0.5) ? 1.0 : -1.0);
+            }
+            out_grad = grad;
+            return v_out;
+        } else {
+            vector pf = sn_fract3(p);
+            float dx = min(pf[0], 1.0 - pf[0]);
+            float dy = min(pf[1], 1.0 - pf[1]);
+            float dz = min(pf[2], 1.0 - pf[2]);
+            float edge = min(dx, min(dy, dz));
+            float bevel = smoothstep(bw, 0.0, edge) * 0.5;
+            float v_out = mix(v, 0.0, bevel);
+            if (edge > 0.0 && edge < bw) {
+                float t = (bw - edge) / bw;
+                float d_bevel = -(6.0 * t * (1.0 - t)) / bw * 0.5;
+                float d_v = -v * d_bevel;
+                if (dx <= dy && dx <= dz) grad[0] = d_v * ((pf[0] < 0.5) ? 1.0 : -1.0);
+                else if (dy <= dz)        grad[1] = d_v * ((pf[1] < 0.5) ? 1.0 : -1.0);
+                else                      grad[2] = d_v * ((pf[2] < 0.5) ? 1.0 : -1.0);
+            }
+            out_grad = grad;
+            return v_out;
+        }
+    }
+    if (type == 2) { // 02: Mod Noise (2D & 3D)
+        float raw = is_2d ? sn_hash21_seed(p[0], p[1], seed) : sn_hash41_seed(p, pw, seed);
+        float v_base = floor(raw * 8.0) / 8.0;
+        vector grad = vector(0.0);
+        if (is_2d) {
+            float pfx = sn_fract(p[0]);
+            float pfy = sn_fract(p[1]);
+            float dx = min(pfx, 1.0 - pfx);
+            float dy = min(pfy, 1.0 - pfy);
+            float edge = min(dx, dy);
+            float bevel = smoothstep(0.08, 0.0, edge) * 0.5;
+            float v = mix(v_base, 0.0, bevel);
+            if (edge > 0.0 && edge < 0.08) {
+                float t = (0.08 - edge) / 0.08;
+                float d_bevel = -(6.0 * t * (1.0 - t)) / 0.08 * 0.5;
+                float d_v = -v_base * d_bevel;
+                if (dx <= dy) grad[0] = d_v * ((pfx < 0.5) ? 1.0 : -1.0);
+                else          grad[1] = d_v * ((pfy < 0.5) ? 1.0 : -1.0);
+            }
+            out_grad = grad;
+            return v;
+        } else {
+            vector pf = sn_fract3(p);
+            float dx = min(pf[0], 1.0 - pf[0]);
+            float dy = min(pf[1], 1.0 - pf[1]);
+            float dz = min(pf[2], 1.0 - pf[2]);
+            float edge = min(dx, min(dy, dz));
+            float bevel = smoothstep(0.08, 0.0, edge) * 0.5;
+            float v = mix(v_base, 0.0, bevel);
+            if (edge > 0.0 && edge < 0.08) {
+                float t = (0.08 - edge) / 0.08;
+                float d_bevel = -(6.0 * t * (1.0 - t)) / 0.08 * 0.5;
+                float d_v = -v_base * d_bevel;
+                if (dx <= dy && dx <= dz) grad[0] = d_v * ((pf[0] < 0.5) ? 1.0 : -1.0);
+                else if (dy <= dz)        grad[1] = d_v * ((pf[1] < 0.5) ? 1.0 : -1.0);
+                else                      grad[2] = d_v * ((pf[2] < 0.5) ? 1.0 : -1.0);
+            }
+            out_grad = grad;
+            return v;
+        }
+    }
+    if (type == 3) { // 03: Cell Noise
+        float f1, f2, cid;
+        vector g1, g2;
+        if (is_2d) sn_worley2D_ex(p[0], p[1], pw, metric, jitter, minkowski_p, seed, f1, f2, cid, g1, g2);
+        else       sn_worley4D_ex(p, pw, metric, jitter, minkowski_p, seed, f1, f2, cid, g1, g2);
+        out_grad = vector(0.0);
+        return cid;
+    }
+    if (type == 4) { // 04: VL Noise
+        vector d = sn_perlin4D_vec3(p + vector(4.2, 1.3, 8.7), pw, seed);
+        vector off_p = p + vector(d[0], d[1], is_2d ? 0.0 : d[2]);
+        vector ng;
+        float n = sn_perlin4D_grad(off_p, pw, seed, ng);
+        if (is_2d) ng[2] = 0.0;
+        out_grad = ng * 0.5;
+        return n * 0.5 + 0.5;
+    }
+
+    // --- CATEGORY D: VORONOI & CELLULAR SUITE (24-27) ---
+    if (type >= 24 && type <= 27) {
+        float f1, f2, cid;
+        vector g1, g2;
+        if (is_2d) sn_worley2D_ex(p[0], p[1], pw, metric, jitter, minkowski_p, seed, f1, f2, cid, g1, g2);
+        else       sn_worley4D_ex(p, pw, metric, jitter, minkowski_p, seed, f1, f2, cid, g1, g2);
+
+        float v = 0.0;
+        vector grad = vector(0.0);
+        if (type == 24) {
+            if (voronoi_mode == 0)      { v = f1; grad = g1; }
+            else if (voronoi_mode == 1) { v = f2; grad = g2; }
+            else if (voronoi_mode == 2) { v = f2 - f1; grad = g2 - g1; }
+            else if (voronoi_mode == 3) { v = f1 + f2; grad = g1 + g2; }
+            else if (voronoi_mode == 4) { v = sn_smin_grad(f1, f2, 0.2, g1, g2, grad); }
+            else if (voronoi_mode == 5) { v = cid; grad = vector(0.0); }
+            else                        { v = f1; grad = g1; }
+        } else if (type == 25) {
+            v = f2; grad = g2;
+        } else if (type == 26) {
+            v = f2 - f1; grad = g2 - g1;
+        } else {
+            float diff = f2 - f1;
+            float edge = smoothstep(0.0, 0.15, diff);
+            v = cid * edge;
+            if (diff > 0.0 && diff < 0.15) {
+                float t = diff / 0.15;
+                float d_edge = (6.0 * t * (1.0 - t)) / 0.15;
+                grad = (cid * d_edge) * (g2 - g1);
+            }
+        }
+        if (is_2d) grad[2] = 0.0;
+        out_grad = grad;
+        return clamp(v, 0.0, 1.0);
+    }
+
+    // --- CATEGORY F: TECH-ART EXTENSIONS (33, 34) ---
+    if (type == 33) { // 33: Gabor / Phasor Anisotropic
+        vector g_grad;
+        float g = sn_gabor_grad(p * 2.0, gabor_dir, 2.0, max(gabor_aniso, 0.1), pw, is_2d, seed, g_grad);
+        if (is_2d) g_grad[2] = 0.0;
+        out_grad = g_grad * 2.0;
+        return g;
+    }
+    if (type == 34) { // 34: Divergence-Free Curl Noise
+        return is_2d ? sn_curl_noise2D(p, pw, seed, out_grad)
+                     : sn_curl_noise3D(p, pw, seed, out_grad);
+    }
+
+    // --- MULTI-OCTAVE CASCADES (Types 5..23, 28..32) ---
+    float sum = 0.0;
+    float amp = 0.5;
+    float max_amp = 0.0;
+    vector total_grad = vector(0.0);
+    vector cur_p = p;
+    float cur_w = pw;
+    float weight = 1.0;
+    float freq_scale = 1.0;
+
+    for (int i = 0; i < 16; i++) {
+        if (i >= max_oct) break;
+
+        float aa_weight = 1.0;
+        if (filter_width > 0.0) {
+            aa_weight = smoothstep(0.5, 0.125, filter_width * freq_scale);
+            if (aa_weight <= 0.0001) break;
+        }
+
+        float oct_mult = (i == max_oct - 1) ? last_oct_weight : 1.0;
+        float cur_amp = amp * oct_mult * aa_weight;
+
+        if (type == 22 && i > 0) { // 22: Zada (Isotropic 2D/3D)
+            float angle = sum * SN_PI;
+            float ca = cos(angle), sa = sin(angle);
+            float zx = cur_p[0] * ca - cur_p[1] * sa;
+            float zy = cur_p[0] * sa + cur_p[1] * ca;
+            cur_p[0] = zx;
+            cur_p[1] = zy;
+            if (!is_2d) {
+                float ca2 = cos(angle * 0.75), sa2 = sin(angle * 0.75);
+                float z2y = cur_p[1] * ca2 - cur_p[2] * sa2;
+                float z2z = cur_p[1] * sa2 + cur_p[2] * ca2;
+                cur_p[1] = z2y;
+                cur_p[2] = z2z;
+            }
+        }
+        if (type == 13 || type == 9) { // 13: Luka / 09: Displaced Turbulence
+            vector lw = sn_perlin4D_vec3(cur_p * 0.65 + vector(13.1), cur_w * 0.65 + 13.1, seed);
+            cur_p[0] += lw[0] * 0.45;
+            cur_p[1] += lw[1] * 0.45;
+            if (!is_2d) cur_p[2] += lw[2] * 0.45;
+        }
+        if (type == 7) { // 07: Wavy Turbulence
+            if (is_2d) {
+                float wx_t = sin(cur_p[1] * SN_PI) * 0.25;
+                float wy_t = sin(cur_p[0] * SN_PI) * 0.25;
+                cur_p[0] += wx_t;
+                cur_p[1] += wy_t;
+            } else {
+                float wx_t = sin(cur_p[1] * SN_PI) * 0.25;
+                float wy_t = sin(cur_p[2] * SN_PI) * 0.25;
+                float wz_t = sin(cur_p[0] * SN_PI) * 0.25;
+                cur_p[0] += wx_t;
+                cur_p[1] += wy_t;
+                cur_p[2] += wz_t;
+            }
+        }
+
+        vector eval_p = cur_p;
+        if (type == 30) { // 30: Fire
+            eval_p[1] -= cur_w * 1.5;
+            eval_p[0] += sin(eval_p[1] * 2.0) * 0.15;
+            if (!is_2d) eval_p[2] += cos(eval_p[1] * 2.0) * 0.15;
+        }
+
+        vector ng_grad;
+        float n = sn_perlin4D_grad(eval_p, cur_w, seed, ng_grad);
+        if (is_2d) ng_grad[2] = 0.0;
+
+        float sig = 0.0;
+        vector d_sig = vector(0.0);
+
+        if (type == 5) { // 05: FBM
+            sig = n * 0.5 + 0.5;
+            d_sig = 0.5 * ng_grad;
+        } else if (type == 6 || type == 7 || type == 9 || type == 15 || type == 30) { // 06,07,09,15,30
+            float sgn = (n >= 0.0) ? 1.0 : -1.0;
+            sig = abs(n);
+            d_sig = sgn * ng_grad;
+        } else if (type == 8) { // 08: Blistered Turbulence
+            float sgn = (n >= 0.0) ? 1.0 : -1.0;
+            float b = 1.0 - abs(n);
+            float inner = b * b - 0.75;
+            float sgn_inner = (inner >= 0.0) ? 1.0 : -1.0;
+            sig = abs(inner);
+            d_sig = (-2.0 * b * sgn * sgn_inner) * ng_grad;
+        } else if (type == 10) { // 10: Ridged Multi Fractal
+            float s = 1.0 - abs(n);
+            float sgn = (n >= 0.0) ? 1.0 : -1.0;
+            sig = s * s * weight;
+            d_sig = (-2.0 * s * sgn * weight) * ng_grad;
+            weight = clamp(sig * 2.0, 0.0, 1.0);
+        } else if (type == 11) { // 11: Ober
+            sig = (n + 0.7) * weight;
+            d_sig = weight * ng_grad;
+            weight = clamp(sig, 0.0, 1.0);
+        } else if (type == 12) { // 12: Buya
+            float s = 1.0 - abs(n);
+            float sgn = (n >= 0.0) ? 1.0 : -1.0;
+            sig = s * weight;
+            d_sig = (-sgn * weight) * ng_grad;
+            weight = clamp(weight * (1.0 - sig * 0.5), 0.0, 1.0);
+        } else if (type == 13) { // 13: Luka
+            float s = 1.0 - abs(n);
+            float sgn = (n >= 0.0) ? 1.0 : -1.0;
+            sig = s * s * weight;
+            d_sig = (-2.0 * s * sgn * weight) * ng_grad;
+            weight = clamp(sig * 2.0, 0.0, 1.0);
+        } else if (type == 14) { // 14: StuPl
+            float s = 1.0 - abs(n);
+            float sgn = (n >= 0.0) ? 1.0 : -1.0;
+            sig = s * s * s;
+            d_sig = (-3.0 * s * s * sgn) * ng_grad;
+            cur_p[0] += ng_grad[0] * 0.15;
+            cur_p[1] += ng_grad[1] * 0.15;
+            if (!is_2d) cur_p[2] += ng_grad[2] * 0.15;
+        } else if (type == 16) { // 16: Hama
+            float f_val = sn_fract(n * 2.5) * 2.0 - 1.0;
+            float sgn_f = (f_val >= 0.0) ? 1.0 : -1.0;
+            sig = abs(f_val);
+            d_sig = (5.0 * sgn_f) * ng_grad;
+        } else if (type == 17) { // 17: Naki
+            float f1, f2, cid;
+            vector g1, g2;
+            if (is_2d) sn_worley2D_ex(cur_p[0], cur_p[1], cur_w, 0, jitter, 2.0, seed, f1, f2, cid, g1, g2);
+            else       sn_worley4D_ex(cur_p, cur_w, 0, jitter, 2.0, seed, f1, f2, cid, g1, g2);
+            float abs_n = abs(n);
+            float sgn_n = (n >= 0.0) ? 1.0 : -1.0;
+            sig = sn_smin_grad(f1, abs_n, 0.25, g1, sgn_n * ng_grad, d_sig);
+        } else if (type == 18) { // 18: Nutous
+            float z_coeff = is_2d ? 0.0 : 1.75;
+            float phase_arg = cur_p[0] * 2.0 + 3.5 * n + cur_p[1] * 1.5 + cur_p[2] * z_coeff;
+            sig = 0.5 + 0.5 * sin(phase_arg);
+            d_sig = (0.5 * cos(phase_arg)) * (3.5 * ng_grad + vector(2.0, 1.5, z_coeff));
+        } else if (type == 19) { // 19: Pezo
+            if ((i & 1) != 0) {
+                sig = max(0.0, n);
+                d_sig = (n > 0.0) ? ng_grad : vector(0.0);
+            } else {
+                sig = n * 0.5 + 0.5;
+                d_sig = 0.5 * ng_grad;
+            }
+        } else if (type == 20) { // 20: Poxo
+            if (i == 0) {
+                sig = n * 0.5 + 0.5;
+                d_sig = 0.5 * ng_grad;
+            } else {
+                sig = -n * n * 0.6;
+                d_sig = (-1.2 * n) * ng_grad;
+            }
+        } else if (type == 21 || type == 23 || type == 28) { // 21: Sema / 23: Cranal / 28: Displaced Voronoi
+            float f1, f2, cid;
+            vector g1, g2;
+            if (is_2d) {
+                sn_worley2D_ex(cur_p[0] + ng_grad[0] * 0.35, cur_p[1] + ng_grad[1] * 0.35,
+                               cur_w, metric, jitter, minkowski_p, seed, f1, f2, cid, g1, g2);
+            } else {
+                sn_worley4D_ex(cur_p + ng_grad * 0.35, cur_w, metric, jitter, minkowski_p, seed, f1, f2, cid, g1, g2);
+            }
+            vector grad_diff = g2 - g1;
+            if (type == 23) {
+                float d = clamp(1.0 - (f2 - f1), 0.0, 1.0);
+                sig = d * d * d * d;
+                d_sig = (-4.0 * d * d * d) * grad_diff;
+            } else {
+                sig = f2 - f1;
+                d_sig = grad_diff;
+            }
+        } else if (type == 22) { // 22: Zada
+            sig = n * 0.5 + 0.5;
+            d_sig = 0.5 * ng_grad;
+        } else if (type == 29) { // 29: Sparse Convolution
+            sig = sn_sparse_conv4D_grad(cur_p, cur_w, is_2d, seed, d_sig);
+        } else if (type == 31) { // 31: Electric
+            vector ng2_grad;
+            float n2 = sn_perlin4D_grad(cur_p + vector(7.31, 2.95, 5.12), cur_w - cur_w * 2.0, seed, ng2_grad);
+            if (is_2d) ng2_grad[2] = 0.0;
+            float diff = n - n2;
+            float sgn_d = (diff >= 0.0) ? 1.0 : -1.0;
+            float denom = 1.0 + 40.0 * abs(diff);
+            sig = 1.0 / denom;
+            d_sig = (-40.0 * sgn_d / (denom * denom)) * (ng_grad - ng2_grad);
+        } else if (type == 32) { // 32: Gaseous (Isotropic 3D Curl-Advected Smoke)
+            if (is_2d) {
+                cur_p[0] += -ng_grad[1] * 0.35;
+                cur_p[1] +=  ng_grad[0] * 0.35;
+            } else {
+                vector tangent = cross(ng_grad, vector(ng_grad[1], ng_grad[2], ng_grad[0]));
+                cur_p += tangent * 0.35;
+            }
+            sig = n * 0.5 + 0.5;
+            d_sig = 0.5 * ng_grad;
+        } else {
+            sig = n * 0.5 + 0.5;
+            d_sig = 0.5 * ng_grad;
+        }
+
+        if (is_2d) d_sig[2] = 0.0;
+
+        sum += sig * cur_amp;
+        total_grad += d_sig * cur_amp * freq_scale;
+        max_amp += cur_amp;
+
+        cur_p = cur_p * lacunarity + sub_offset;
+        cur_w *= sqrt(max(lacunarity, 0.0001));
+        amp *= gain;
+        freq_scale *= lacunarity;
+    }
+
+    float inv_max = 1.0 / max(max_amp, 0.0001);
+    float final_val = (max_amp > 0.0001) ? (sum * inv_max) : 0.0;
+    vector final_grad = total_grad * inv_max;
+
+    if (type == 15) { // 15: Dents cubic shaping
+        float clamped_v = clamp(final_val, 0.0, 1.0);
+        final_grad *= (3.0 * clamped_v * clamped_v);
+        final_val = clamped_v * clamped_v * clamped_v;
+    }
+
+    out_grad = final_grad;
+    return clamp(final_val, 0.0, 1.0);
+}
+
+// ----------------------------------------------------------------------------
+// 5. MAIN OSL SHADER
+// ----------------------------------------------------------------------------
+shader soulnoise
+[[ string help = "SoulNoise v1.0 procedural noise engine for Karma CPU, Karma XPU, MaterialX, and OSL" ]]
+(
+    // Geometry & Coordinate Inputs (MaterialX defaultgeomprop compatible)
+    point position = P
+        [[ string help = "World/Object Position (defaultgeomprop: Pworld)" ]],
+    normal in_normal = N
+        [[ string help = "Surface Normal (defaultgeomprop: Nworld)" ]],
+    vector texcoord = vector(u, v, 0.0)
+        [[ string help = "UV Texture Coordinates (defaultgeomprop: UV0)" ]],
+    point rest = point(0.0)
+        [[ string help = "Rest Position Primvar (defaultgeomprop: rest)" ]],
+    point rest2 = point(0.0)
+        [[ string help = "Secondary Rest Position Primvar (defaultgeomprop: rest2)" ]],
+    vector warp = vector(0.0)
+        [[ string help = "External 3D vector warp displacement" ]],
+    float mask = 1.0
+        [[ string help = "Intensity mask multiplier" ]],
+
+    // Main Parameters (All 35 Patterns)
+    int noise_type = 0
+        [[ string widget = "mapper",
+           string options = "Perlin:0|Box Noise:1|Mod Noise:2|Cell Noise:3|VL Noise:4|FBM:5|Turbulence:6|Wavy Turbulence:7|Blistered Turbulence:8|Displaced Turbulence:9|Ridged Multi Fractal:10|Ober:11|Buya:12|Luka:13|StuPl:14|Dents:15|Hama:16|Naki:17|Nutous:18|Pezo:19|Poxo:20|Sema:21|Zada:22|Cranal:23|Voronoi 1 (F1):24|Voronoi 2 (F2):25|Voronoi 3 (F2-F1):26|Cell Voronoi:27|Displaced Voronoi:28|Sparse Convolution:29|Fire:30|Electric:31|Gaseous:32|Gabor / Phasor:33|Curl Noise:34" ]],
+    int seed = 42,
+    float octaves = 4.0,
+    float lacunarity = 2.0,
+    float gain = 0.5,
+    vector sub_offset = vector(0.0),
+    int voronoi_mode = 0,
+    int cell_metric = 0,
+    float minkowski_p = 0.5,
+    float jitter = 1.0,
+    float self_warp = 0.0,
+    vector gabor_dir = vector(1.0, 0.0, 0.0),
+    float gabor_aniso = 1.0,
+
+    // Transform & Coordinate Space
+    int coord_space = 0
+        [[ string widget = "mapper",
+           string options = "Auto:0|2D UV:1|3D Rest Primvar:2|3D Surface P:3|4D Torus (Tileable):4|Triplanar:5|Custom Position:6" ]],
+    int use_rest = 1,
+    float rest_ratio = 0.0,
+    float blend_sharpness = 4.0,
+    vector tile_period = vector(4.0, 4.0, 0.0),
+    float scale = 4.0,
+    vector rel_scale = vector(1.0),
+    vector offset = vector(0.0),
+    vector rotate_deg = vector(0.0),
+    float ext_warp_amp = 0.0,
+    float anti_alias = 1.0,
+
+    // Animation
+    float phase = 0.0,
+    float anim_speed = 1.0,
+    int do_loop = 0,
+    float loop_period = 5.0,
+
+    // Shading & Output
+    float low_clip = 0.0,
+    float high_clip = 1.0,
+    float soft_clip = 0.0,
+    float brightness = 0.0,
+    float contrast = 0.0,
+    float gamma = 1.0,
+    int invert = 0,
+    int do_abs = 0,
+    float cycle_waves = 0.0,
+    int range_mapping = 0,
+    float bump_amp = 1.0,
+    int color_mode = 0,
+    color color1 = color(0.0),
+    color color2 = color(1.0),
+
+    // Outputs (4 Synchronized Channels)
+    output float out_noise = 0.0,
+    output color out_color = color(0.0),
+    output normal out_normal = N,
+    output vector out_grad = vector(0.0)
+)
+{
+    // 1. Resolve Coordinate Space (Zero string getattribute calls for Karma XPU)
+    point P_sample = point(0.0);
+    int is_2d = 0;
+
+    if (coord_space == 1) { // 2D UV
+        is_2d = 1;
+        P_sample = point(texcoord[0], texcoord[1], 0.0);
+    } else if (coord_space == 2) { // 3D Rest Primvar
+        P_sample = (dot(vector(rest), vector(rest)) > 1e-8) ? rest : position;
+    } else if (coord_space == 3) { // 3D Surface P
+        P_sample = position;
+    } else if (coord_space == 4) { // 4D Torus
+        P_sample = point(texcoord[0], texcoord[1], 0.0);
+    } else if (coord_space == 5) { // Triplanar
+        P_sample = position;
+    } else if (coord_space == 6) { // Custom Position
+        P_sample = position;
+    } else { // Auto
+        if (use_rest && dot(vector(rest), vector(rest)) > 1e-8) {
+            P_sample = rest;
+        } else if (dot(vector(position), vector(position)) > 1e-8) {
+            P_sample = position;
+        } else if (dot(texcoord, texcoord) > 1e-8) {
+            is_2d = 1;
+            P_sample = point(texcoord[0], texcoord[1], 0.0);
+        } else {
+            P_sample = P;
+        }
+    }
+
+    // 2. External Warp
+    if (ext_warp_amp != 0.0) {
+        P_sample += warp * ext_warp_amp;
+    }
+
+    // 3. Transform
+    vector safe_rel = max(rel_scale, vector(0.001));
+    point P_trans = (P_sample + offset) * (scale / safe_rel);
+
+    if (rotate_deg != vector(0.0)) {
+        P_trans = rotate(P_trans, radians(rotate_deg[0]), point(0,0,0), point(1,0,0));
+        P_trans = rotate(P_trans, radians(rotate_deg[1]), point(0,0,0), point(0,1,0));
+        P_trans = rotate(P_trans, radians(rotate_deg[2]), point(0,0,0), point(0,0,1));
+    }
+
+    // 4. Time & Filter Width
+    float t_global = 0.0;
+    getattribute("globals:time", t_global);
+    float time_w = phase + t_global * anim_speed;
+    float fw = (anti_alias > 0.0) ? (length(filterwidth(P_trans)) * anti_alias) : 0.0;
+
+    // 5. Evaluate Noise (with Dual-Rest, Triplanar, or Loop Period)
+    float val = 0.0;
+    vector grad = vector(0.0);
+    vector N_surf = normalize(vector(in_normal));
+
+    if (coord_space == 5) { // Triplanar Projection
+        vector n_abs = abs(N_surf);
+        float sharp = max(blend_sharpness, 0.1);
+        vector w = vector(pow(n_abs[0], sharp), pow(n_abs[1], sharp), pow(n_abs[2], sharp));
+        w /= max(w[0] + w[1] + w[2], 1e-5);
+
+        vector gx = vector(0.0), gy = vector(0.0), gz = vector(0.0);
+        float vx = (w[0] > 0.001) ? evaluate_soulnoise(noise_type, vector(P_trans[1], P_trans[2], 0.0), time_w, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, 1, seed, fw, gx) : 0.0;
+        float vy = (w[1] > 0.001) ? evaluate_soulnoise(noise_type, vector(P_trans[0], P_trans[2], 0.0), time_w, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, 1, seed, fw, gy) : 0.0;
+        float vz = (w[2] > 0.001) ? evaluate_soulnoise(noise_type, vector(P_trans[0], P_trans[1], 0.0), time_w, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, 1, seed, fw, gz) : 0.0;
+
+        val = vx * w[0] + vy * w[1] + vz * w[2];
+        grad = vector(gy[0] * w[1] + gz[0] * w[2],
+                      gx[0] * w[0] + gz[1] * w[2],
+                      gx[1] * w[0] + gy[1] * w[1]);
+    } else if (coord_space == 4) { // 4D Torus Tileable
+        float tp_x = max(tile_period[0], 1.0);
+        float tp_y = max(tile_period[1], 1.0);
+        float r1 = (tp_x * scale) / SN_TAU;
+        float r2 = (tp_y * scale) / SN_TAU;
+        float a1 = texcoord[0] * SN_TAU;
+        float a2 = texcoord[1] * SN_TAU;
+        vector p_torus = vector(r1 * cos(a1), r1 * sin(a1), r2 * cos(a2));
+        float w_torus = r2 * sin(a2) + time_w;
+        val = evaluate_soulnoise(noise_type, p_torus, w_torus, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, 0, seed, fw, grad);
+    } else if (do_loop && loop_period > 0.001) { // Circular Time Loop
+        float t0 = fmod(time_w, loop_period);
+        if (t0 < 0.0) t0 += loop_period;
+        float t1 = t0 - loop_period;
+        float blend = 0.5 - 0.5 * cos((t0 / loop_period) * SN_TAU);
+        vector g0, g1;
+        float v0 = evaluate_soulnoise(noise_type, vector(P_trans), t0, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, is_2d, seed, fw, g0);
+        float v1 = evaluate_soulnoise(noise_type, vector(P_trans), t1, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, is_2d, seed, fw, g1);
+        val = mix(v0, v1, blend);
+        grad = mix(g0, g1, blend);
+    } else if (coord_space == 2 && rest_ratio > 0.0001 && dot(vector(rest2), vector(rest2)) > 1e-8) { // Dual-Rest Blending
+        point p2 = (rest2 + warp * ext_warp_amp + offset) * (scale / safe_rel);
+        if (rotate_deg != vector(0.0)) {
+            p2 = rotate(p2, radians(rotate_deg[0]), point(0,0,0), point(1,0,0));
+            p2 = rotate(p2, radians(rotate_deg[1]), point(0,0,0), point(0,1,0));
+            p2 = rotate(p2, radians(rotate_deg[2]), point(0,0,0), point(0,0,1));
+        }
+        vector g0, g1;
+        float v0 = evaluate_soulnoise(noise_type, vector(P_trans), time_w, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, is_2d, seed, fw, g0);
+        float v1 = evaluate_soulnoise(noise_type, vector(p2), time_w, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, is_2d, seed, fw, g1);
+        float rr = clamp(rest_ratio, 0.0, 1.0);
+        val = mix(v0, v1, rr);
+        grad = mix(g0, g1, rr);
+    } else {
+        val = evaluate_soulnoise(noise_type, vector(P_trans), time_w, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, is_2d, seed, fw, grad);
+    }
+
+    // 6. Maxon Post-Processing & Chain-Rule Derivative Propagation
+    float d_post = 1.0;
+
+    if (do_abs) {
+        float s = val * 2.0 - 1.0;
+        d_post *= (s >= 0.0) ? 2.0 : -2.0;
+        val = abs(s);
+    }
+    if (cycle_waves > 0.0001) {
+        float arg = val * SN_TAU * cycle_waves;
+        d_post *= (0.5 * SN_TAU * cycle_waves * sin(arg));
+        val = 0.5 - 0.5 * cos(arg);
+    }
+    if (invert) {
+        val = 1.0 - val;
+        d_post = -d_post;
+    }
+
+    float denom = max(high_clip - low_clip, 0.0001);
+    float inv_denom = 1.0 / denom;
+    float clipped = (val - low_clip) * inv_denom;
+    if (soft_clip > 0.001) {
+        float c01 = clamp(clipped, 0.0, 1.0);
+        float sc = smoothstep(0.0, 1.0, c01);
+        float d_sc = (clipped > 0.0 && clipped < 1.0) ? (6.0 * c01 * (1.0 - c01)) : 0.0;
+        d_post *= mix(1.0, d_sc, soft_clip) * inv_denom;
+        val = mix(clipped, sc, soft_clip);
+    } else {
+        d_post *= inv_denom;
+        val = clipped;
+    }
+
+    val = (val - 0.5) * (1.0 + contrast) + 0.5 + brightness;
+    d_post *= (1.0 + contrast);
+
+    if (gamma != 1.0) {
+        if (val > 0.0) {
+            float inv_g = 1.0 / max(gamma, 0.01);
+            d_post *= inv_g * pow(val, inv_g - 1.0);
+            val = pow(val, inv_g);
+        } else {
+            d_post = 0.0;
+        }
+    }
+
+    if (range_mapping == 0) {
+        if (val <= 0.0 || val >= 1.0) d_post = 0.0;
+        val = clamp(val, 0.0, 1.0);
+    } else if (range_mapping == 1) {
+        float th = tanh((val - 0.5) * 2.0);
+        d_post *= (1.0 - th * th);
+        val = 0.5 + 0.5 * th;
+    } else if (range_mapping == 3) {
+        val = sn_fract(val);
+    } else if (range_mapping == 4) {
+        float f2 = sn_fract(val * 0.5) * 2.0 - 1.0;
+        if (f2 < 0.0) d_post = -d_post;
+        val = abs(f2);
+    } else if (range_mapping == 5) {
+        val = (val >= 0.5) ? 1.0 : 0.0;
+        d_post = 0.0;
+    } else if (range_mapping == 6) {
+        val = val * 2.0 - 1.0;
+        d_post *= 2.0;
+    }
+
+    val *= mask;
+    grad *= (d_post * mask);
+
+    // 7. Write 4 Synchronized Outputs
+    out_noise = val;
+    out_color = mix(color1, color2, clamp(val, 0.0, 1.0));
+    out_grad = grad;
+
+    // Analytical Surface Normal Perturbation (No calculatenormal())
+    vector grad_tangent = grad - N_surf * dot(N_surf, grad);
+    vector n_pert = N_surf - bump_amp * grad_tangent;
+    out_normal = (length(n_pert) > 0.0001) ? normalize(normal(n_pert)) : in_normal;
+}

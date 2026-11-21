@@ -1,0 +1,29 @@
+# Houdini HDA Backups & Temp Files
+otls/backup/
+**/backup/
+*.hda.bak*
+*.hip.bak*
+*.hip~
+*.oso
+
+# Scratch & Build Artifacts
+scratch/
+*.tmp
+*.log
+
+# Python Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS & Editor Metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+.ts/
+SoulNoise/

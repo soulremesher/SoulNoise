@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <linearGradient id="soulGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF3366" />
+      <stop offset="50%" stop-color="#9933FF" />
+      <stop offset="100%" stop-color="#00EEFF" />
+    </linearGradient>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141724" />
+      <stop offset="100%" stop-color="#080A10" />
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="1.5" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+  </defs>
+
+  <!-- Background rounded plate -->
+  <rect x="2" y="2" width="44" height="44" rx="10" fill="url(#bgGrad)" stroke="#303850" stroke-width="1.5" />
+
+  <!-- Procedural contour wave curves -->
+  <path d="M 6 36 C 14 36, 18 20, 24 20 C 30 20, 34 32, 42 32" 
+        fill="none" stroke="url(#soulGrad)" stroke-width="3" stroke-linecap="round" filter="url(#glow)" />
+
+  <path d="M 6 24 C 13 24, 16 12, 24 12 C 32 12, 35 28, 42 28" 
+        fill="none" stroke="url(#soulGrad)" stroke-width="2" stroke-linecap="round" opacity="0.85" />
+
+  <path d="M 6 16 C 12 16, 17 8, 24 8 C 31 8, 36 20, 42 20" 
+        fill="none" stroke="url(#soulGrad)" stroke-width="1.2" stroke-linecap="round" opacity="0.45" />
+
+  <!-- Core pulse node point -->
+  <circle cx="24" cy="20" r="3.5" fill="#00EEFF" filter="url(#glow)" />
+  <circle cx="24" cy="20" r="1.5" fill="#FFFFFF" />
+</svg>

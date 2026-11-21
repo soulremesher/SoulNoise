@@ -1,0 +1,13 @@
+{
+    "env": [
+        {
+            "SOULNOISE": "F:/Houdini/SoulNoise"
+        },
+        {
+            "HOUDINI_PATH": {
+                "value": "$SOULNOISE",
+                "prepend": true
+            }
+        }
+    ]
+}
