@@ -9,6 +9,7 @@ Run with Houdini 22 hython:
 """
 
 import os
+import re
 import hou
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -36,23 +37,17 @@ def make_scalar_ramp_template(name, label):
     return t
 
 
-COP_KERNEL_CODE = r"""
+COP_STAGE1_KERNEL = r"""
 #include "soulnoise_core.h"
 
 // --- Inputs ---
 #bind layer !ref?
 #bind layer pos? float3 val=0
 #bind layer warp? float3 val=0
-#bind layer mask? float val=1.0f
 
-// --- Outputs (7 Synchronized PBR & Utility Channels) ---
+// --- Outputs ---
 #bind layer &!noise float
-#bind layer &!color float4
-#bind layer &!normal float3
 #bind layer &!grad float3
-#bind layer &!roughness float
-#bind layer &!metallic float
-#bind layer &!height float
 
 // --- Parameters ---
 #bind parm noise_type int val=13
@@ -83,43 +78,6 @@ COP_KERNEL_CODE = r"""
 #bind parm do_loop int val=0
 #bind parm loop_period float val=5.0
 
-#bind parm do_abs int val=0
-#bind parm cycles float val=0.0
-#bind parm invert int val=0
-#bind parm low_clip float val=0.0
-#bind parm high_clip float val=1.0
-#bind parm soft_clip float val=0.0
-#bind parm brightness float val=0.0
-#bind parm contrast float val=0.0
-#bind parm gamma float val=1.0
-#bind parm range_mode int val=0
-#bind parm bump_amp float val=1.0
-#bind parm color_mode int val=0
-#bind parm color1 float3 val={0,0,0}
-#bind parm color2 float3 val={1,1,1}
-#bind ramp color_ramp float3
-
-// --- PBR Map Controls ---
-#bind parm color_saturation float val=1.0
-#bind parm color_brightness float val=1.0
-#bind parm use_roughness_ramp int val=1
-#bind parm roughness_min float val=0.2
-#bind parm roughness_max float val=0.85
-#bind parm roughness_invert int val=0
-#bind ramp roughness_ramp float
-#bind parm use_metallic_ramp int val=1
-#bind parm metallic_min float val=0.0
-#bind parm metallic_max float val=1.0
-#bind parm metallic_invert int val=0
-#bind ramp metallic_ramp float
-#bind parm use_height_ramp int val=1
-#bind parm height_scale float val=1.0
-#bind parm height_bias float val=0.0
-#bind parm height_invert int val=0
-#bind ramp height_ramp float
-#bind parm flip_y int val=0
-#bind parm normal_encoded int val=1
-
 @KERNEL
 {
     int has_pos = @pos.bound;
@@ -130,11 +88,7 @@ COP_KERNEL_CODE = r"""
     float2 uv = ((float2)(@ix, @iy) + 0.5f) / (float2)(max(@xres, 1), max(@yres, 1));
     float3 P = (float3)(uv.x, uv.y, 0.0f);
 
-    if (@coord_space == 0) {
-        P = has_pos ? @pos : (float3)(uv.x, uv.y, 0.0f);
-    } else if (@coord_space == 1) {
-        P = (float3)(uv.x, uv.y, 0.0f);
-    } else if (@coord_space == 3) {
+    if (@coord_space == 0 || @coord_space == 3) {
         P = has_pos ? @pos : (float3)(uv.x, uv.y, 0.0f);
     }
 
@@ -232,7 +186,86 @@ COP_KERNEL_CODE = r"""
         grad = (float3)(du, dv, 0.0f);
     }
 
-    // 5. Post-Processing & Chain-Rule Derivative Propagation
+    @noise.set(v);
+    @grad.set(grad);
+}
+"""
+
+COP_PBR_STAGE_KERNEL = r"""
+inline float pbr_fract(float x) { return x - floor(x); }
+
+// --- Inputs ---
+#bind layer raw_noise float
+#bind layer raw_grad float3
+#bind layer min_val float
+#bind layer max_val float
+#bind layer mask? float val=1.0f
+
+// --- Outputs (7 Synchronized PBR & Utility Channels) ---
+#bind layer &!Noise float
+#bind layer &!BaseColor float4
+#bind layer &!Normal float3
+#bind layer &!Grad float3
+#bind layer &!Roughness float
+#bind layer &!Metalness float
+#bind layer &!Height float
+
+// --- Shaping & PBR Parameters ---
+#bind parm auto_normalize int val=1
+#bind parm do_abs int val=0
+#bind parm cycles float val=0.0
+#bind parm invert int val=0
+#bind parm low_clip float val=0.0
+#bind parm high_clip float val=1.0
+#bind parm soft_clip float val=0.0
+#bind parm brightness float val=0.0
+#bind parm contrast float val=0.0
+#bind parm gamma float val=1.0
+#bind parm range_mode int val=0
+#bind parm bump_amp float val=1.0
+#bind parm color_mode int val=0
+#bind parm color1 float3 val={0,0,0}
+#bind parm color2 float3 val={1,1,1}
+#bind ramp color_ramp float3
+
+#bind parm color_saturation float val=1.0
+#bind parm color_brightness float val=1.0
+#bind parm use_roughness_ramp int val=1
+#bind parm roughness_min float val=0.2
+#bind parm roughness_max float val=0.85
+#bind parm roughness_invert int val=0
+#bind ramp roughness_ramp float
+#bind parm use_metallic_ramp int val=1
+#bind parm metallic_min float val=0.0
+#bind parm metallic_max float val=1.0
+#bind parm metallic_invert int val=0
+#bind ramp metallic_ramp float
+#bind parm use_height_ramp int val=1
+#bind parm height_scale float val=1.0
+#bind parm height_bias float val=0.0
+#bind parm height_invert int val=0
+#bind ramp height_ramp float
+#bind parm flip_y int val=0
+#bind parm normal_encoded int val=1
+
+@KERNEL
+{
+    float v = @raw_noise;
+    float3 grad = @raw_grad;
+
+    // 1. Canvas Min/Max Auto-Normalization (before post-processing & ramps)
+    if (@auto_normalize != 0) {
+        float mn = @min_val.bufferIndex((int2)(0, 0));
+        float mx = @max_val.bufferIndex((int2)(0, 0));
+        float span = mx - mn;
+        if (span > 1.0e-5f) {
+            float inv_span = 1.0f / span;
+            v = clamp((v - mn) * inv_span, 0.0f, 1.0f);
+            grad *= inv_span;
+        }
+    }
+
+    // 2. Post-Processing & Chain-Rule Derivative Propagation
     float d_post = 1.0f;
     if (@do_abs) {
         float s = v * 2.0f - 1.0f;
@@ -282,9 +315,9 @@ COP_KERNEL_CODE = r"""
         d_post *= (1.0f - th * th);
         v = 0.5f + 0.5f * th;
     } else if (@range_mode == 3) {
-        v = sn_fract(v);
+        v = pbr_fract(v);
     } else if (@range_mode == 4) {
-        float f2 = sn_fract(v * 0.5f) * 2.0f - 1.0f;
+        float f2 = pbr_fract(v * 0.5f) * 2.0f - 1.0f;
         if (f2 < 0.0f) d_post = -d_post;
         v = fabs(f2);
     } else if (@range_mode == 5) {
@@ -298,17 +331,15 @@ COP_KERNEL_CODE = r"""
     }
     grad *= d_post;
 
-    // 6. Write Synchronized Outputs
-    @noise.set(v);
-    @grad.set(grad);
+    // 3. Write 7 Synchronized PBR & Utility Outputs
+    @Noise.set(v);
+    @Grad.set(grad);
 
     float t_ramp = clamp(v, 0.0f, 1.0f);
 
-    // Height & Height-Ramp-Synced Normal
     float h0 = (@use_height_ramp != 0) ? @height_ramp.getAt(t_ramp) : v;
     if (@height_invert != 0) h0 = 1.0f - h0;
-    float h_out = h0 * @height_scale + @height_bias;
-    @height.set(h_out);
+    @Height.set(h0 * @height_scale + @height_bias);
 
     float d_hr = 1.0f;
     if (@use_height_ramp != 0) {
@@ -321,30 +352,59 @@ COP_KERNEL_CODE = r"""
     float2 ng_xy = grad.xy * n_gain;
     if (@flip_y != 0) ng_xy.y = -ng_xy.y;
     float3 nrm = normalize((float3)(-ng_xy.x, -ng_xy.y, 1.0f));
-    @normal.set((@normal_encoded != 0) ? (nrm * 0.5f + 0.5f) : nrm);
+    @Normal.set((@normal_encoded != 0) ? (nrm * 0.5f + 0.5f) : nrm);
 
-    // Color Output
-    float3 rgb = (float3)(0.0f);
-    if (@color_mode == 0) {
-        rgb = mix(@color1, @color2, t_ramp);
-    } else {
-        rgb = @color_ramp.getAt(t_ramp);
-    }
+    float3 rgb = (@color_mode == 0) ? mix(@color1, @color2, t_ramp) : @color_ramp.getAt(t_ramp);
     float luma = dot(rgb, (float3)(0.2126f, 0.7152f, 0.0722f));
     rgb = mix((float3)(luma), rgb, max(@color_saturation, 0.0f));
     rgb = max(rgb * max(@color_brightness, 0.0f), (float3)(0.0f));
-    @color.set((float4)(rgb.x, rgb.y, rgb.z, 1.0f));
+    @BaseColor.set((float4)(rgb.x, rgb.y, rgb.z, 1.0f));
 
-    // Roughness & Metallic
     float r = (@use_roughness_ramp != 0) ? clamp(@roughness_ramp.getAt(t_ramp), 0.0f, 1.0f) : t_ramp;
     if (@roughness_invert != 0) r = 1.0f - r;
-    @roughness.set(clamp(mix(@roughness_min, @roughness_max, r), 0.0f, 1.0f));
+    @Roughness.set(clamp(mix(@roughness_min, @roughness_max, r), 0.0f, 1.0f));
 
     float m = (@use_metallic_ramp != 0) ? clamp(@metallic_ramp.getAt(t_ramp), 0.0f, 1.0f) : t_ramp;
     if (@metallic_invert != 0) m = 1.0f - m;
-    @metallic.set(clamp(mix(@metallic_min, @metallic_max, m), 0.0f, 1.0f));
+    @Metalness.set(clamp(mix(@metallic_min, @metallic_max, m), 0.0f, 1.0f));
 }
 """
+
+
+def link_opencl_bindings(cl_node, hda_node, specs):
+    cl_node.parm("bindings").set(len(specs))
+    for bi, (bname, btype, bdef, kind) in enumerate(specs, start=1):
+        cl_node.parm(f"bindings{bi}_name").set(bname)
+        cl_node.parm(f"bindings{bi}_type").set(btype)
+        if kind == "float":
+            p = cl_node.parm(f"bindings{bi}_fval")
+            p.deleteAllKeyframes()
+            p.set(bdef)
+            p.setExpression(f'ch("../{bname}")')
+        elif kind == "int":
+            p = cl_node.parm(f"bindings{bi}_intval")
+            p.deleteAllKeyframes()
+            p.set(bdef)
+            p.setExpression(f'ch("../{bname}")')
+        elif kind == "float3":
+            tup = hda_node.parmTuple(bname)
+            for k, subp in enumerate(tup):
+                vp = cl_node.parm(f"bindings{bi}_v3val{k + 1}")
+                vp.deleteAllKeyframes()
+                vp.set(bdef[k])
+                vp.setExpression(f'ch("../{subp.name()}")')
+        elif kind == "ramp_rgb":
+            cl_node.parm(f"bindings{bi}_ramptype").set(1)
+            cl_node.parm(f"bindings{bi}_rampsize").set(1024)
+            rp = cl_node.parm(f"bindings{bi}_ramp_rgb")
+            rp.deleteAllKeyframes()
+            rp.set(hda_node.parm(bname))
+        elif kind == "ramp_flt":
+            cl_node.parm(f"bindings{bi}_ramptype").set(0)
+            cl_node.parm(f"bindings{bi}_rampsize").set(1024)
+            rp = cl_node.parm(f"bindings{bi}_ramp")
+            rp.deleteAllKeyframes()
+            rp.set(hda_node.parm(bname))
 
 
 def sync_cop_hda():
@@ -362,8 +422,12 @@ def sync_cop_hda():
     node = copnet.createNode("soulnoise::1.0", "sn_cop")
     node.allowEditingOfContents()
 
-    # Add PBR UI folder to HDA definition first so ch("../...") resolves cleanly
+    # 1. Update HDA UI (auto_normalize toggle in tab_main_3 + PBR Maps tab)
     ptg = defn.parmTemplateGroup()
+    if ptg.find("auto_normalize") is None:
+        an_parm = hou.ToggleParmTemplate("auto_normalize", "Auto Normalize (0..1)", default_value=True)
+        ptg.insertBefore("do_abs", an_parm)
+
     tab_pbr = hou.FolderParmTemplate("tab_pbr", "PBR Maps", folder_type=hou.folderType.Tabs)
     tab_pbr.addParmTemplate(hou.FloatParmTemplate("color_saturation", "Color Saturation", 1, default_value=(1.0,), min=0.0, max=2.0))
     tab_pbr.addParmTemplate(hou.FloatParmTemplate("color_brightness", "Color Brightness", 1, default_value=(1.0,), min=0.0, max=3.0))
@@ -388,6 +452,7 @@ def sync_cop_hda():
     tab_pbr.addParmTemplate(hou.ToggleParmTemplate("flip_y", "Flip Normal Y", default_value=False))
     tab_pbr.addParmTemplate(hou.ToggleParmTemplate("normal_encoded", "Encode Normal [0..1]", default_value=True))
     upsert_folder(ptg, tab_pbr)
+
     for rname in ("color_ramp", "roughness_ramp", "metallic_ramp", "height_ramp"):
         rpt = ptg.find(rname)
         if rpt is not None:
@@ -395,107 +460,190 @@ def sync_cop_hda():
             ptg.replace(rname, rpt)
     defn.setParmTemplateGroup(ptg)
 
-    # Update internal OpenCL node
+    # 2. Configure Stage 1: soulnoise_cl (raw noise + grad)
+    inp_node = node.node("inputs")
+    sw_node = node.node("size_switch")
     cl = node.node("soulnoise_cl")
-    cl.parm("kernelcode").set(COP_KERNEL_CODE)
+    cl.parm("kernelcode").set(COP_STAGE1_KERNEL)
+    cl.parm("inputs").set(3)
+    for ii, (iname, itype, iopt) in enumerate([("ref", 7, 1), ("pos", 4, 1), ("warp", 4, 1)], start=1):
+        cl.parm(f"input{ii}_name").set(iname)
+        cl.parm(f"input{ii}_type").set(itype)
+        cl.parm(f"input{ii}_optional").set(iopt)
+    cl.setInput(0, sw_node, 0)
+    cl.setInput(1, inp_node, 0)
+    cl.setInput(2, inp_node, 1)
+    if len(cl.inputs()) > 3:
+        cl.setInput(3, None)
 
-    # Configure outputs 1..7 on soulnoise_cl
-    cl.parm("outputs").set(7)
-    for idx, (oname, otype) in enumerate([
-        ("noise", 2), ("color", 5), ("normal", 4), ("grad", 4),
-        ("roughness", 2), ("metallic", 2), ("height", 2),
-    ], start=1):
-        cl.parm(f"output{idx}_name").set(oname)
-        cl.parm(f"output{idx}_type").set(otype)
-        if oname == "grad":
-            cl.parm(f"output{idx}_precision").set(0)
+    cl.parm("outputs").set(2)
+    cl.parm("output1_name").set("noise")
+    cl.parm("output1_type").set(2)
+    cl.parm("output1_precision").set(0)
+    cl.parm("output2_name").set("grad")
+    cl.parm("output2_type").set(4)
+    cl.parm("output2_precision").set(0)
 
-    # Map existing bindings by name so we are idempotent
-    bind_specs = [
-        ("color_saturation",   1, 1.0,  "float"),
-        ("color_brightness",   1, 1.0,  "float"),
-        ("use_roughness_ramp", 0, 1,    "int"),
-        ("roughness_min",      1, 0.2,  "float"),
-        ("roughness_max",      1, 0.85, "float"),
-        ("roughness_invert",   0, 0,    "int"),
-        ("roughness_ramp",     5, None, "ramp_flt"),
-        ("use_metallic_ramp",  0, 1,    "int"),
-        ("metallic_min",       1, 0.0,  "float"),
-        ("metallic_max",       1, 1.0,  "float"),
-        ("metallic_invert",    0, 0,    "int"),
-        ("metallic_ramp",      5, None, "ramp_flt"),
-        ("use_height_ramp",    0, 1,    "int"),
-        ("height_scale",       1, 1.0,  "float"),
-        ("height_bias",        1, 0.0,  "float"),
-        ("height_invert",      0, 0,    "int"),
-        ("height_ramp",        5, None, "ramp_flt"),
-        ("flip_y",             0, 0,    "int"),
-        ("normal_encoded",     0, 1,    "int"),
+    stage1_specs = [
+        ("noise_type",   0, 13,               "int"),
+        ("seed",         0, 42,               "int"),
+        ("octaves",      1, 4.0,              "float"),
+        ("lacunarity",   1, 2.0,              "float"),
+        ("gain",         1, 0.5,              "float"),
+        ("sub_offset",   3, (0.0, 0.0, 0.0),  "float3"),
+        ("coord_space",  0, 0,                "int"),
+        ("scale",        1, 4.0,              "float"),
+        ("rel_scale",    3, (1.0, 1.0, 1.0),  "float3"),
+        ("offset",       3, (0.0, 0.0, 0.0),  "float3"),
+        ("rotate",       3, (0.0, 0.0, 0.0),  "float3"),
+        ("tile_period",  2, (4.0, 4.0),       "float2"),
+        ("ext_warp_amp", 1, 0.0,              "float"),
+        ("self_warp",    1, 0.0,              "float"),
+        ("cell_metric",  0, 0,                "int"),
+        ("jitter",       1, 1.0,              "float"),
+        ("minkowski_p",  1, 1.5,              "float"),
+        ("voronoi_mode", 0, 0,                "int"),
+        ("gabor_dir",    3, (1.0, 0.0, 0.0),  "float3"),
+        ("gabor_aniso",  1, 1.0,              "float"),
+        ("phase",        1, 0.0,              "float"),
+        ("anim_speed",   1, 1.0,              "float"),
+        ("do_loop",      0, 0,                "int"),
+        ("loop_period",  1, 5.0,              "float"),
     ]
-    existing_idx = {}
-    cur_n = cl.parm("bindings").evalAsInt()
-    for i in range(1, cur_n + 1):
-        existing_idx[cl.parm(f"bindings{i}_name").eval()] = i
-
-    next_n = cur_n
-    for bname, _, _, _ in bind_specs:
-        if bname not in existing_idx:
-            next_n += 1
-            existing_idx[bname] = next_n
-    if next_n != cur_n:
-        cl.parm("bindings").set(next_n)
-
-    for bname, btype, bdef, kind in bind_specs:
-        bi = existing_idx[bname]
+    cl.parm("bindings").set(len(stage1_specs))
+    for bi, (bname, btype, bdef, kind) in enumerate(stage1_specs, start=1):
         cl.parm(f"bindings{bi}_name").set(bname)
         cl.parm(f"bindings{bi}_type").set(btype)
         if kind == "float":
-            p = cl.parm(f"bindings{bi}_fval")
-            p.deleteAllKeyframes()
-            p.set(bdef)
-            p.setExpression(f'ch("../{bname}")')
+            p = cl.parm(f"bindings{bi}_fval"); p.deleteAllKeyframes(); p.set(bdef); p.setExpression(f'ch("../{bname}")')
         elif kind == "int":
-            p = cl.parm(f"bindings{bi}_intval")
-            p.deleteAllKeyframes()
-            p.set(bdef)
-            p.setExpression(f'ch("../{bname}")')
-        elif kind == "ramp_flt":
-            cl.parm(f"bindings{bi}_ramptype").set(0)
-            cl.parm(f"bindings{bi}_rampsize").set(1024)
-            rp = cl.parm(f"bindings{bi}_ramp")
-            rp.deleteAllKeyframes()
-            rp.set(2)
-            cl.parm(f"bindings{bi}_ramp1pos").set(0.0)
-            cl.parm(f"bindings{bi}_ramp1value").set(0.0)
-            cl.parm(f"bindings{bi}_ramp1interp").set(1)
-            cl.parm(f"bindings{bi}_ramp2pos").set(1.0)
-            cl.parm(f"bindings{bi}_ramp2value").set(1.0)
-            cl.parm(f"bindings{bi}_ramp2interp").set(1)
-            rp.setExpression(f'ch("../{bname}")')
-            for stop in (1, 2):
-                cl.parm(f"bindings{bi}_ramp{stop}pos").setExpression(f'ch("../{bname}{stop}pos")')
-                cl.parm(f"bindings{bi}_ramp{stop}value").setExpression(f'ch("../{bname}{stop}value")')
-                cl.parm(f"bindings{bi}_ramp{stop}interp").setExpression(f'ch("../{bname}{stop}interp")')
+            p = cl.parm(f"bindings{bi}_intval"); p.deleteAllKeyframes(); p.set(bdef); p.setExpression(f'ch("../{bname}")')
+        elif kind == "float2":
+            for k, subp in enumerate(node.parmTuple(bname)):
+                vp = cl.parm(f"bindings{bi}_v2val{k + 1}"); vp.deleteAllKeyframes(); vp.set(bdef[k]); vp.setExpression(f'ch("../{subp.name()}")')
+        elif kind == "float3":
+            for k, subp in enumerate(node.parmTuple(bname)):
+                vp = cl.parm(f"bindings{bi}_v3val{k + 1}"); vp.deleteAllKeyframes(); vp.set(bdef[k]); vp.setExpression(f'ch("../{subp.name()}")')
 
-    # Wire outputs 5, 6, 7 into subnet outputs node
+    # 3. Rebuild Stage 2 (statistics COP) & Stage 3 (pbr_maps_cl) cleanly
+    for old_name in ("noise_stats", "pbr_maps_cl"):
+        old_n = node.node(old_name)
+        if old_n is not None:
+            old_n.destroy()
+
+    st = node.createNode("statistics", "noise_stats")
+    st.setInput(0, cl, 0)
+
+    pbr_cl = node.createNode("opencl", "pbr_maps_cl")
+    pbr_cl.parm("kernelcode").set(COP_PBR_STAGE_KERNEL)
+    pbr_cl.parm("inputs").set(5)
+    for ii, (iname, itype, iopt) in enumerate([
+        ("raw_noise", 2, 0), ("raw_grad", 4, 0), ("min_val", 2, 0), ("max_val", 2, 0), ("mask", 2, 1)
+    ], start=1):
+        pbr_cl.parm(f"input{ii}_name").set(iname)
+        pbr_cl.parm(f"input{ii}_type").set(itype)
+        pbr_cl.parm(f"input{ii}_optional").set(iopt)
+    pbr_cl.setInput(0, cl, 0)
+    pbr_cl.setInput(1, cl, 1)
+    pbr_cl.setInput(2, st, 1)
+    pbr_cl.setInput(3, st, 2)
+    pbr_cl.setInput(4, inp_node, 2)
+
+    pbr_cl.parm("outputs").set(7)
+    for idx, (oname, otype) in enumerate([
+        ("Noise", 2), ("BaseColor", 5), ("Normal", 4), ("Grad", 4),
+        ("Roughness", 2), ("Metalness", 2), ("Height", 2),
+    ], start=1):
+        pbr_cl.parm(f"output{idx}_name").set(oname)
+        pbr_cl.parm(f"output{idx}_type").set(otype)
+        if oname == "Grad":
+            pbr_cl.parm(f"output{idx}_precision").set(0)
+
+    stage3_specs = [
+        ("auto_normalize",     0, 1,               "int"),
+        ("do_abs",             0, 0,               "int"),
+        ("cycles",             1, 0.0,             "float"),
+        ("invert",             0, 0,               "int"),
+        ("low_clip",           1, 0.0,             "float"),
+        ("high_clip",          1, 1.0,             "float"),
+        ("soft_clip",          1, 0.0,             "float"),
+        ("brightness",         1, 0.0,             "float"),
+        ("contrast",           1, 0.0,             "float"),
+        ("gamma",              1, 1.0,             "float"),
+        ("range_mode",         0, 0,               "int"),
+        ("bump_amp",           1, 1.0,             "float"),
+        ("color_mode",         0, 0,               "int"),
+        ("color1",             3, (0.0, 0.0, 0.0), "float3"),
+        ("color2",             3, (1.0, 1.0, 1.0), "float3"),
+        ("color_ramp",         5, None,            "ramp_rgb"),
+        ("color_saturation",   1, 1.0,             "float"),
+        ("color_brightness",   1, 1.0,             "float"),
+        ("use_roughness_ramp", 0, 1,               "int"),
+        ("roughness_min",      1, 0.2,             "float"),
+        ("roughness_max",      1, 0.85,            "float"),
+        ("roughness_invert",   0, 0,               "int"),
+        ("roughness_ramp",     5, None,            "ramp_flt"),
+        ("use_metallic_ramp",  0, 1,               "int"),
+        ("metallic_min",       1, 0.0,             "float"),
+        ("metallic_max",       1, 1.0,             "float"),
+        ("metallic_invert",    0, 0,               "int"),
+        ("metallic_ramp",      5, None,            "ramp_flt"),
+        ("use_height_ramp",    0, 1,               "int"),
+        ("height_scale",       1, 1.0,             "float"),
+        ("height_bias",        1, 0.0,             "float"),
+        ("height_invert",      0, 0,               "int"),
+        ("height_ramp",        5, None,            "ramp_flt"),
+        ("flip_y",             0, 0,               "int"),
+        ("normal_encoded",     0, 1,               "int"),
+    ]
+    link_opencl_bindings(pbr_cl, node, stage3_specs)
+
     out_node = node.node("outputs")
     for idx in range(7):
-        out_node.setInput(idx, cl, idx)
+        out_node.setInput(idx, pbr_cl, idx)
 
+    node.layoutChildren()
     defn.updateFromNode(node)
     defn.setMaxNumOutputs(7)
+
+    # 4. Update DialogScript port names & signature
     ds = defn.sections()["DialogScript"].contents()
-    extra_outs = "\n    output\troughness\troughness\n    output\tmetallic\tmetallic\n    output\theight\theight"
-    if "output\troughness" not in ds and "    output\tgrad\tgrad" in ds:
-        ds = ds.replace("    output\tgrad\tgrad", "    output\tgrad\tgrad" + extra_outs, 1)
-    old_sig = "    signature\tdefault\tMono\t{ RGB RGB Mono Metadata }\t{ Mono RGBA RGB RGB }"
-    new_sig = "    signature\tdefault\tMono\t{ RGB RGB Mono Metadata }\t{ Mono RGBA RGB RGB Mono Mono Mono }"
-    if old_sig in ds:
-        ds = ds.replace(old_sig, new_sig, 1)
+    ds = re.sub(
+        r'(    input\t[^\r\n]+\r?\n)+(    output\t[^\r\n]+\r?\n)+    signature\t[^\r\n]+',
+        (
+            "    input\tP\tP\n"
+            "    input\tWarp\tWarp\n"
+            "    input\tMask\tMask\n"
+            "    input\tSizeRef\tSizeRef\n"
+            "    output\tNoise\tNoise\n"
+            "    output\tBaseColor\tBaseColor\n"
+            "    output\tNormal\tNormal\n"
+            "    output\tGrad\tGrad\n"
+            "    output\tRoughness\tRoughness\n"
+            "    output\tMetalness\tMetalness\n"
+            "    output\tHeight\tHeight\n"
+            "    signature\tdefault\tMono\t{ RGB RGB Mono Metadata }\t{ Mono RGBA RGB RGB Mono Mono Mono }"
+        ),
+        ds,
+        count=1,
+    )
     defn.addSection("DialogScript", ds)
     defn.save(hda_path)
+
+    # 5. Export Soul Painter SP_Noise HDA alongside other SP_* HDAs
+    sp_hda_path = r"H:/My Drive/AssetLib/HDAs/COPs/SP_Noise.hda"
+    if os.path.isfile(sp_hda_path):
+        os.remove(sp_hda_path)
+    defn.copyToHDAFile(sp_hda_path, new_name="SP_Noise", new_menu_name="SP_Noise")
+    hou.hda.installFile(sp_hda_path)
+    sp_defn = hou.hda.definitionsInFile(sp_hda_path)[0]
+    sp_ds = sp_defn.sections()["DialogScript"].contents()
+    sp_ds = sp_ds.replace("    label\tSoulNoise", "    label\tSP_Noise", 1)
+    sp_defn.addSection("DialogScript", sp_ds)
+    sp_defn.save(sp_hda_path)
+
     copnet.destroy()
-    print(f"[PASS] Synced {hda_path} (7 PBR outputs + scalar/color ramps + torus Jacobian)")
+    print(f"[PASS] Synced {hda_path} and exported {sp_hda_path}")
 
 
 def sync_sop_hda():

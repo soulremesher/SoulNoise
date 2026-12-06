@@ -61,10 +61,11 @@ SoulNoise/
 
 ## **3. Context Guides**
 
-### **A. Copernicus (`Cop/soulnoise::1.0`)**
-- **7 Synchronized PBR Outputs:** `noise` (Mono float), `color` (RGBA via Two-Color Blend or Custom Color Ramp with saturation/brightness), `normal` (tangent-space normal map synced to `height_scale`, `height_invert`, `flip_y`, `normal_encoded`), `grad` (raw analytical 3D gradient / curl vector), `roughness` (Mono remap), `metallic` (Mono remap), and `height` (Mono `height_scale`/`height_bias`).
-- **4 Optional Inputs:** `pos` (3D World/Rest Position or custom UV), `warp` (3D vector flow map), `mask` (scalar multiplier), and `size_ref` (canvas resolution reference).
-- **Seam-Free 3D UV & 2D Torus Projection:** Reads `@pos` and `@warp` with exact integer pixel indexing (`CLK_FILTER_NEAREST`), coverage unpremultiplication, 3×3 UV gutter fallback, seam-safe `filter_width`, orthonormal `(T, B, N_surf)` tangent-space normal projection across arbitrarily rotated UV islands, and exact 4D torus Jacobian normals + periodic cellular/Gabor/sparse tiling in `coord_space = 3`.
+### **A. Copernicus (`Cop/soulnoise::1.0` / `SP_Noise`)**
+- **7 Synchronized PBR Outputs:** `Noise` (Mono float), `BaseColor` (RGBA via Two-Color Blend or Custom Color Ramp with `color_saturation`/`color_brightness`), `Normal` (tangent-space normal map synced to `height_ramp`, `height_scale`, `height_invert`, `flip_y`, `normal_encoded`), `Grad` (raw analytical 3D gradient / curl vector), `Roughness` (Mono ramp & range remap), `Metalness` (Mono ramp & range remap), and `Height` (Mono ramp + `height_scale`/`height_bias`).
+- **4 Optional Inputs:** `P` (3D World/Rest Position or custom UV), `Warp` (3D vector flow map), `Mask` (scalar multiplier applied post-normalization), and `SizeRef` (canvas resolution reference).
+- **2-Stage GPU Min/Max Auto-Normalization:** When `auto_normalize` is enabled (default ON), a native Copernicus `statistics` pass measures exact per-canvas `minimum` and `maximum` across unmasked `raw_noise` and rescales both `v` and `grad` before post-processing and PBR ramps so every noise pattern spans the full `[0, 1]` ramp range.
+- **Seam-Free 3D UV & 2D Torus Projection:** Reads `@pos` and `@warp` with exact integer pixel indexing, orthonormal `(T, B, N_surf)` tangent-space normal projection, and exact 4D torus Jacobian normals + periodic cellular/Gabor/sparse tiling in `coord_space = 2`.
 
 ### **B. Geometry SOPs (`Sop/soulnoise::1.0`)**
 - **SIMD VEX Execution:** Evaluates directly on point/vertex attributes (`f@soulnoise`, optional `v@soulnoise_grad`, optional `i@soulnoise_id`) as well as Volumes / VDBs / HeightFields, with `sn_eval_pbr_maps()` and `sn_wrap_mod()` helpers for synchronized PBR channel generation.
