@@ -398,13 +398,35 @@ def link_opencl_bindings(cl_node, hda_node, specs):
             cl_node.parm(f"bindings{bi}_rampsize").set(1024)
             rp = cl_node.parm(f"bindings{bi}_ramp_rgb")
             rp.deleteAllKeyframes()
-            rp.set(hda_node.parm(bname))
+            hou.hscript(
+                f"opmultiparm {cl_node.path()} "
+                f"'bindings{bi}_ramp_rgb#pos' '../{bname}#pos' "
+                f"'bindings{bi}_ramp_rgb#cr' '../{bname}#cr' "
+                f"'bindings{bi}_ramp_rgb#cg' '../{bname}#cg' "
+                f"'bindings{bi}_ramp_rgb#cb' '../{bname}#cb' "
+                f"'bindings{bi}_ramp_rgb#interp' '../{bname}#interp'"
+            )
+            rp.set(2)
+            rp.setExpression(f'ch("../{bname}")')
+            for stop in (1, 2):
+                for suf in ("pos", "cr", "cg", "cb", "interp"):
+                    cl_node.parm(f"bindings{bi}_ramp_rgb{stop}{suf}").setExpression(f'ch("../{bname}{stop}{suf}")')
         elif kind == "ramp_flt":
             cl_node.parm(f"bindings{bi}_ramptype").set(0)
             cl_node.parm(f"bindings{bi}_rampsize").set(1024)
             rp = cl_node.parm(f"bindings{bi}_ramp")
             rp.deleteAllKeyframes()
-            rp.set(hda_node.parm(bname))
+            hou.hscript(
+                f"opmultiparm {cl_node.path()} "
+                f"'bindings{bi}_ramp#pos' '../{bname}#pos' "
+                f"'bindings{bi}_ramp#value' '../{bname}#value' "
+                f"'bindings{bi}_ramp#interp' '../{bname}#interp'"
+            )
+            rp.set(2)
+            rp.setExpression(f'ch("../{bname}")')
+            for stop in (1, 2):
+                for suf in ("pos", "value", "interp"):
+                    cl_node.parm(f"bindings{bi}_ramp{stop}{suf}").setExpression(f'ch("../{bname}{stop}{suf}")')
 
 
 def sync_cop_hda():
@@ -638,8 +660,32 @@ def sync_cop_hda():
     hou.hda.installFile(sp_hda_path)
     sp_defn = hou.hda.definitionsInFile(sp_hda_path)[0]
     sp_ds = sp_defn.sections()["DialogScript"].contents()
-    sp_ds = sp_ds.replace("    label\tSoulNoise", "    label\tSP_Noise", 1)
+    sp_ds = re.sub(r"    name\t[^\r\n]+", "    name\tSP_Noise", sp_ds, count=1)
+    sp_ds = re.sub(r"    script\t[^\r\n]+", "    script\tSP_Noise", sp_ds, count=1)
+    sp_ds = re.sub(r"    label\t[^\r\n]+", "    label\tSP_Noise", sp_ds, count=1)
     sp_defn.addSection("DialogScript", sp_ds)
+    sp_shelf = """<?xml version="1.0" encoding="UTF-8"?>
+<shelfDocument>
+  <!-- This file contains definitions of shelves, toolbars, and tools.
+ It should not be hand-edited when it is being used by the application.
+ Note, that two definitions of the same element are not allowed in
+ a single file. -->
+
+  <tool name="$HDA_DEFAULT_TOOL" label="$HDA_LABEL" icon="$HDA_ICON">
+    <toolMenuContext name="viewer">
+      <contextNetType>COP</contextNetType>
+    </toolMenuContext>
+    <toolMenuContext name="network">
+      <contextOpType>$HDA_TABLE_AND_NAME</contextOpType>
+    </toolMenuContext>
+    <toolSubmenu>SoulPainter</toolSubmenu>
+    <script scriptType="python"><![CDATA[import coptoolutils
+
+coptoolutils.genericTool(kwargs, '$HDA_NAME')]]></script>
+  </tool>
+</shelfDocument>
+"""
+    sp_defn.addSection("Tools.shelf", sp_shelf)
     sp_defn.save(sp_hda_path)
 
     copnet.destroy()
