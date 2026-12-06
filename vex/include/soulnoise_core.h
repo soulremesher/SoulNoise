@@ -423,11 +423,11 @@ sn_worley_res sn_worley2D_ex(const vector2 p; float time_w; int metric; float ji
                 }
             } else { // Minkowski Lp
                 float mp = max(minkowski_p, 0.1);
-                dist = pow(pow(ad.x, mp) + pow(ad.y, mp), 1.0 / mp);
+                dist = pow(max(pow(max(ad.x, 1e-6), mp) + pow(max(ad.y, 1e-6), mp), 1e-6), 1.0 / mp);
                 float inv_d = 1.0 / max(dist, 1e-5);
                 grad2 = set(
-                    pow(ad.x * inv_d, mp - 1.0) * sx,
-                    pow(ad.y * inv_d, mp - 1.0) * sy
+                    pow(max(ad.x * inv_d, 1e-5), mp - 1.0) * sx,
+                    pow(max(ad.y * inv_d, 1e-5), mp - 1.0) * sy
                 );
             }
 
@@ -521,12 +521,12 @@ sn_worley_res sn_worley4D_ex(const vector4 p; int metric; float jitter; float mi
                     }
                 } else { // Minkowski Lp
                     float mp = max(minkowski_p, 0.1);
-                    dist = pow(pow(ad.x, mp) + pow(ad.y, mp) + pow(ad.z, mp), 1.0 / mp);
+                    dist = pow(max(pow(max(ad.x, 1e-6), mp) + pow(max(ad.y, 1e-6), mp) + pow(max(ad.z, 1e-6), mp), 1e-6), 1.0 / mp);
                     float inv_d = 1.0 / max(dist, 1e-5);
                     grad3 = set(
-                        pow(ad.x * inv_d, mp - 1.0) * sx,
-                        pow(ad.y * inv_d, mp - 1.0) * sy,
-                        pow(ad.z * inv_d, mp - 1.0) * sz
+                        pow(max(ad.x * inv_d, 1e-5), mp - 1.0) * sx,
+                        pow(max(ad.y * inv_d, 1e-5), mp - 1.0) * sy,
+                        pow(max(ad.z * inv_d, 1e-5), mp - 1.0) * sz
                     );
                 }
 
@@ -1307,6 +1307,50 @@ vector4 sn_eval_triplanar(
     );
 
     return SET4(val, grad.x, grad.y, grad.z);
+}
+
+// ----------------------------------------------------------------------------
+// 6. SYNCHRONIZED PBR CHANNEL HELPERS (Color, Roughness, Metallic, Height)
+// ----------------------------------------------------------------------------
+
+int sn_wrap_mod(int v; int per) {
+    int m = v % per;
+    return (m < 0) ? (m + per) : m;
+}
+
+void sn_eval_pbr_maps(
+    float val;
+    const vector color1;
+    const vector color2;
+    float color_saturation;
+    float color_brightness;
+    float roughness_min;
+    float roughness_max;
+    int roughness_invert;
+    float metallic_min;
+    float metallic_max;
+    int metallic_invert;
+    float height_scale;
+    float height_bias;
+    int height_invert;
+    export vector out_color;
+    export float out_roughness;
+    export float out_metallic;
+    export float out_height
+) {
+    float t01 = clamp(val, 0.0, 1.0);
+    vector c = lerp(color1, color2, t01);
+    float luma = dot(c, set(0.2126, 0.7152, 0.0722));
+    out_color = max(lerp(set(luma, luma, luma), c, max(color_saturation, 0.0)) * max(color_brightness, 0.0), set(0.0, 0.0, 0.0));
+
+    float r01 = (roughness_invert != 0) ? (1.0 - t01) : t01;
+    out_roughness = clamp(lerp(roughness_min, roughness_max, r01), 0.0, 1.0);
+
+    float m01 = (metallic_invert != 0) ? (1.0 - t01) : t01;
+    out_metallic = clamp(lerp(metallic_min, metallic_max, m01), 0.0, 1.0);
+
+    float h0 = (height_invert != 0) ? (1.0 - val) : val;
+    out_height = h0 * height_scale + height_bias;
 }
 
 #endif // __SOULNOISE_CORE_VEX_H__

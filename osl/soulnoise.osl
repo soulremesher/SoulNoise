@@ -323,10 +323,10 @@ void sn_worley2D_ex(float px, float py, float time_w, int metric, float jitter, 
                 }
             } else {
                 float mp = max(minkowski_p, 0.1);
-                dist = pow(pow(adx, mp) + pow(ady, mp), 1.0 / mp);
+                dist = pow(max(pow(max(adx, 1e-6), mp) + pow(max(ady, 1e-6), mp), 1e-6), 1.0 / mp);
                 float inv_d = 1.0 / max(dist, 1e-5);
-                gx = pow(adx * inv_d, mp - 1.0) * sx;
-                gy = pow(ady * inv_d, mp - 1.0) * sy;
+                gx = pow(max(adx * inv_d, 1e-5), mp - 1.0) * sx;
+                gy = pow(max(ady * inv_d, 1e-5), mp - 1.0) * sy;
             }
 
             vector grad3 = vector(gx, gy, 0.0);
@@ -413,12 +413,12 @@ void sn_worley4D_ex(vector p, float pw, int metric, float jitter, float minkowsk
                     }
                 } else {
                     float mp = max(minkowski_p, 0.1);
-                    dist = pow(pow(ad[0], mp) + pow(ad[1], mp) + pow(ad[2], mp), 1.0 / mp);
+                    dist = pow(max(pow(max(ad[0], 1e-6), mp) + pow(max(ad[1], 1e-6), mp) + pow(max(ad[2], 1e-6), mp), 1e-6), 1.0 / mp);
                     float inv_d = 1.0 / max(dist, 1e-5);
                     grad3 = vector(
-                        pow(ad[0] * inv_d, mp - 1.0) * sx,
-                        pow(ad[1] * inv_d, mp - 1.0) * sy,
-                        pow(ad[2] * inv_d, mp - 1.0) * sz
+                        pow(max(ad[0] * inv_d, 1e-5), mp - 1.0) * sx,
+                        pow(max(ad[1] * inv_d, 1e-5), mp - 1.0) * sy,
+                        pow(max(ad[2] * inv_d, 1e-5), mp - 1.0) * sz
                     );
                 }
 
@@ -1080,11 +1080,28 @@ shader soulnoise
     color color1 = color(0.0),
     color color2 = color(1.0),
 
-    // Outputs (4 Synchronized Channels)
+    // PBR Map Remapping Parameters
+    float color_saturation = 1.0,
+    float color_brightness = 1.0,
+    float roughness_min = 0.2,
+    float roughness_max = 0.85,
+    int roughness_invert = 0,
+    float metallic_min = 0.0,
+    float metallic_max = 1.0,
+    int metallic_invert = 0,
+    float height_scale = 1.0,
+    float height_bias = 0.0,
+    int height_invert = 0,
+    int flip_y = 0,
+
+    // Outputs (7 Synchronized PBR Channels)
     output float out_noise = 0.0,
     output color out_color = color(0.0),
     output normal out_normal = N,
-    output vector out_grad = vector(0.0)
+    output vector out_grad = vector(0.0),
+    output float out_roughness = 0.2,
+    output float out_metallic = 0.0,
+    output float out_height = 0.0
 )
 {
     // 1. Resolve Coordinate Space (Zero string getattribute calls for Karma XPU)
@@ -1158,7 +1175,7 @@ shader soulnoise
         grad = vector(gy[0] * w[1] + gz[0] * w[2],
                       gx[0] * w[0] + gz[1] * w[2],
                       gx[1] * w[0] + gy[1] * w[1]);
-    } else if (coord_space == 4) { // 4D Torus Tileable
+    } else if (coord_space == 4) { // 4D Torus Tileable (with optional circular time loop)
         float tp_x = max(tile_period[0], 1.0);
         float tp_y = max(tile_period[1], 1.0);
         float r1 = (tp_x * scale) / SN_TAU;
@@ -1166,8 +1183,19 @@ shader soulnoise
         float a1 = texcoord[0] * SN_TAU;
         float a2 = texcoord[1] * SN_TAU;
         vector p_torus = vector(r1 * cos(a1), r1 * sin(a1), r2 * cos(a2));
-        float w_torus = r2 * sin(a2) + time_w;
-        val = evaluate_soulnoise(noise_type, p_torus, w_torus, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, 0, seed, fw, grad);
+        if (do_loop && loop_period > 0.001) {
+            float t0 = fmod(time_w, loop_period);
+            if (t0 < 0.0) t0 += loop_period;
+            float t1 = t0 - loop_period;
+            float blend = 0.5 - 0.5 * cos((t0 / loop_period) * SN_TAU);
+            vector g0, g1;
+            float v0 = evaluate_soulnoise(noise_type, p_torus, r2 * sin(a2) + t0, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, 0, seed, fw, g0);
+            float v1 = evaluate_soulnoise(noise_type, p_torus, r2 * sin(a2) + t1, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, 0, seed, fw, g1);
+            val = mix(v0, v1, blend);
+            grad = mix(g0, g1, blend);
+        } else {
+            val = evaluate_soulnoise(noise_type, p_torus, r2 * sin(a2) + time_w, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, 0, seed, fw, grad);
+        }
     } else if (do_loop && loop_period > 0.001) { // Circular Time Loop
         float t0 = fmod(time_w, loop_period);
         if (t0 < 0.0) t0 += loop_period;
@@ -1264,13 +1292,26 @@ shader soulnoise
     val *= mask;
     grad *= (d_post * mask);
 
-    // 7. Write 4 Synchronized Outputs
+    // 7. Write 7 Synchronized PBR Outputs
+    float t01 = clamp(val, 0.0, 1.0);
+    color c_mix = mix(color1, color2, t01);
+    float luma = 0.2126 * c_mix[0] + 0.7152 * c_mix[1] + 0.0722 * c_mix[2];
+    color c_sat = mix(color(luma), c_mix, max(color_saturation, 0.0)) * max(color_brightness, 0.0);
+
+    float r01 = (roughness_invert != 0) ? (1.0 - t01) : t01;
+    float m01 = (metallic_invert != 0) ? (1.0 - t01) : t01;
+    float h0 = (height_invert != 0) ? (1.0 - val) : val;
+
     out_noise = val;
-    out_color = mix(color1, color2, clamp(val, 0.0, 1.0));
+    out_color = max(c_sat, color(0.0));
     out_grad = grad;
+    out_roughness = clamp(mix(roughness_min, roughness_max, r01), 0.0, 1.0);
+    out_metallic = clamp(mix(metallic_min, metallic_max, m01), 0.0, 1.0);
+    out_height = h0 * height_scale + height_bias;
 
     // Analytical Surface Normal Perturbation (No calculatenormal())
+    float n_gain = bump_amp * height_scale * (height_invert != 0 ? -1.0 : 1.0);
     vector grad_tangent = grad - N_surf * dot(N_surf, grad);
-    vector n_pert = N_surf - bump_amp * grad_tangent;
+    vector n_pert = N_surf - n_gain * grad_tangent;
     out_normal = (length(n_pert) > 0.0001) ? normalize(normal(n_pert)) : in_normal;
 }

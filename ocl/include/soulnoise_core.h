@@ -335,11 +335,11 @@ static sn_worley_res sn_worley2D_ex(float2 p, float time_w, int metric, float ji
                 }
             } else { // Minkowski Lp
                 float mp = max(minkowski_p, 0.1f);
-                dist = pow(pow(ad.x, mp) + pow(ad.y, mp), 1.0f / mp);
+                dist = pow(max(pow(max(ad.x, 1e-6f), mp) + pow(max(ad.y, 1e-6f), mp), 1e-6f), 1.0f / mp);
                 float inv_d = 1.0f / max(dist, 1e-5f);
                 grad2 = (float2)(
-                    pow(ad.x * inv_d, mp - 1.0f) * sgn.x,
-                    pow(ad.y * inv_d, mp - 1.0f) * sgn.y
+                    pow(max(ad.x * inv_d, 1e-5f), mp - 1.0f) * sgn.x,
+                    pow(max(ad.y * inv_d, 1e-5f), mp - 1.0f) * sgn.y
                 );
             }
 
@@ -429,12 +429,12 @@ static sn_worley_res sn_worley4D_ex(float4 p, int metric, float jitter, float mi
                     }
                 } else { // Minkowski Lp
                     float mp = max(minkowski_p, 0.1f);
-                    dist = pow(pow(ad.x, mp) + pow(ad.y, mp) + pow(ad.z, mp), 1.0f / mp);
+                    dist = pow(max(pow(max(ad.x, 1e-6f), mp) + pow(max(ad.y, 1e-6f), mp) + pow(max(ad.z, 1e-6f), mp), 1e-6f), 1.0f / mp);
                     float inv_d = 1.0f / max(dist, 1e-5f);
                     grad3 = (float3)(
-                        pow(ad.x * inv_d, mp - 1.0f) * sgn.x,
-                        pow(ad.y * inv_d, mp - 1.0f) * sgn.y,
-                        pow(ad.z * inv_d, mp - 1.0f) * sgn.z
+                        pow(max(ad.x * inv_d, 1e-5f), mp - 1.0f) * sgn.x,
+                        pow(max(ad.y * inv_d, 1e-5f), mp - 1.0f) * sgn.y,
+                        pow(max(ad.z * inv_d, 1e-5f), mp - 1.0f) * sgn.z
                     );
                 }
 
@@ -1036,6 +1036,388 @@ static inline __attribute__((overloadable)) float4 evaluate_soulnoise(
         metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso,
         voronoi_mode, is_2d, 0u, 0.0f
     );
+}
+
+// ----------------------------------------------------------------------------
+// 5. PERIODIC 2D WRAPPING & 4D TORUS JACOBIAN EXTENSIONS
+// ----------------------------------------------------------------------------
+
+static inline int sn_wrap_mod(int v, int per) {
+    int m = v % per;
+    return (m < 0) ? (m + per) : m;
+}
+
+static float4 sn_perlin4D_grad4(float4 p, uint seed, float* out_dw) {
+    int4 pi = convert_int4(floor(p));
+    float4 pf = p - convert_float4(pi);
+    float4 u  = sn_quintic(pf);
+    float4 du = sn_quintic_deriv(pf);
+
+    float val = 0.0f;
+    float4 grad = (float4)(0.0f);
+
+    #pragma unroll
+    for (int i = 0; i < 16; i++) {
+        int4 ci = (int4)(i & 1, (i >> 1) & 1, (i >> 2) & 1, (i >> 3) & 1);
+        uint4 h = sn_pcg4d(as_uint4(pi + ci), seed);
+        float4 g = convert_float4(h) * SN_INV_2POW32 * 2.0f - 1.0f;
+        float4 d = pf - convert_float4(ci);
+        float dot_gd = dot(g, d);
+
+        float wx = ci.x ? u.x : (1.0f - u.x);
+        float wy = ci.y ? u.y : (1.0f - u.y);
+        float wz = ci.z ? u.z : (1.0f - u.z);
+        float ww = ci.w ? u.w : (1.0f - u.w);
+
+        float dwx = ci.x ? du.x : -du.x;
+        float dwy = ci.y ? du.y : -du.y;
+        float dwz = ci.z ? du.z : -du.z;
+        float dww = ci.w ? du.w : -du.w;
+
+        val += dot_gd * wx * wy * wz * ww;
+
+        grad.x += (g.x * wx + dot_gd * dwx) * wy * wz * ww;
+        grad.y += (g.y * wy + dot_gd * dwy) * wx * wz * ww;
+        grad.z += (g.z * wz + dot_gd * dwz) * wx * wy * ww;
+        grad.w += (g.w * ww + dot_gd * dww) * wx * wy * wz;
+    }
+    float scaled = val * 1.5f;
+    float scale_ok = (fabs(scaled) > 1.0f) ? 0.0f : 1.5f;
+    *out_dw = grad.w * scale_ok;
+    return (float4)(clamp(scaled, -1.0f, 1.0f), grad.xyz * scale_ok);
+}
+
+static sn_worley_res sn_worley2D_ex_wrap(float2 p, float time_w, int metric, float jitter, float minkowski_p, uint seed, int2 wrap_per) {
+    if (wrap_per.x <= 0 || wrap_per.y <= 0) {
+        return sn_worley2D_ex(p, time_w, metric, jitter, minkowski_p, seed);
+    }
+    int2 pi = convert_int2(floor(p));
+    float2 pf = p - convert_float2(pi);
+
+    float f1 = 1e10f, f2 = 1e10f, f3 = 1e10f;
+    float best_id = 0.0f;
+    float3 g1 = (float3)(0.0f);
+    float3 g2 = (float3)(0.0f);
+
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            int2 offset_i = (int2)(x, y);
+            int2 cell_i = (int2)(sn_wrap_mod(pi.x + x, wrap_per.x), sn_wrap_mod(pi.y + y, wrap_per.y));
+
+            uint4 hu = sn_pcg4d(as_uint4((int4)(cell_i.x, cell_i.y, 0, 0)), seed);
+            float4 h0 = convert_float4(hu) * SN_INV_2POW32;
+
+            float2 rnd = 0.5f + 0.45f * sin(h0.xy * SN_TAU + time_w * (0.5f + h0.zw * 0.5f));
+            float2 feat = convert_float2(offset_i) + mix((float2)(0.5f), rnd, jitter);
+
+            float2 d = pf - feat;
+            float2 ad = fabs(d);
+            float2 sgn = (float2)(d.x >= 0.0f ? 1.0f : -1.0f, d.y >= 0.0f ? 1.0f : -1.0f);
+
+            float dist = 0.0f;
+            float2 grad2 = (float2)(0.0f);
+
+            if (metric == 0) {
+                dist = length(d);
+                grad2 = d / max(dist, 1e-5f);
+            } else if (metric == 1) {
+                dist = dot(d, d);
+                grad2 = 2.0f * d;
+            } else if (metric == 2) {
+                dist = ad.x + ad.y;
+                grad2 = sgn;
+            } else if (metric == 3) {
+                if (ad.x >= ad.y) { dist = ad.x; grad2 = (float2)(sgn.x, 0.0f); }
+                else              { dist = ad.y; grad2 = (float2)(0.0f, sgn.y); }
+            } else {
+                float mp = max(minkowski_p, 0.1f);
+                dist = pow(max(pow(max(ad.x, 1e-6f), mp) + pow(max(ad.y, 1e-6f), mp), 1e-6f), 1.0f / mp);
+                float inv_d = 1.0f / max(dist, 1e-5f);
+                grad2 = (float2)(
+                    pow(max(ad.x * inv_d, 1e-5f), mp - 1.0f) * sgn.x,
+                    pow(max(ad.y * inv_d, 1e-5f), mp - 1.0f) * sgn.y
+                );
+            }
+
+            float3 grad3 = (float3)(grad2.x, grad2.y, 0.0f);
+            if (dist < f1) { f3 = f2; f2 = f1; g2 = g1; f1 = dist; g1 = grad3; best_id = h0.w; }
+            else if (dist < f2) { f3 = f2; f2 = dist; g2 = grad3; }
+            else if (dist < f3) { f3 = dist; }
+        }
+    }
+
+    sn_worley_res res;
+    res.f1 = f1; res.f2 = f2; res.f3 = f3; res.id = best_id;
+    res.grad_f1 = g1; res.grad_f2 = g2;
+    return res;
+}
+
+static float4 sn_sparse_conv4D_grad_wrap(float4 p, int is_2d, uint seed, int2 wrap_per) {
+    if (!is_2d || wrap_per.x <= 0 || wrap_per.y <= 0) {
+        return sn_sparse_conv4D_grad(p, is_2d, seed);
+    }
+    int2 pi = convert_int2(floor(p.xy));
+    float2 pf = p.xy - convert_float2(pi);
+
+    float sum = 0.0f, w_sum = 0.0f;
+    float2 grad_sum = (float2)(0.0f), grad_w = (float2)(0.0f);
+
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            int2 offset_i = (int2)(x, y);
+            int2 cell_i = (int2)(sn_wrap_mod(pi.x + x, wrap_per.x), sn_wrap_mod(pi.y + y, wrap_per.y));
+
+            uint4 hu = sn_pcg4d(as_uint4((int4)(cell_i.x, cell_i.y, 0, 0)), seed);
+            float4 h0 = convert_float4(hu) * SN_INV_2POW32;
+
+            float2 pos = convert_float2(offset_i) + (0.5f + 0.45f * sin(h0.xy * SN_TAU + p.w * (0.5f + h0.zw * 0.5f)));
+            float amp = h0.w * 2.0f - 1.0f;
+            float2 d = pf - pos;
+            float r2 = dot(d, d);
+            if (r2 < 1.0f) {
+                float omr2 = 1.0f - r2;
+                float flt = omr2 * omr2 * omr2;
+                float2 d_flt = (-6.0f * omr2 * omr2) * d;
+                sum += amp * flt; grad_sum += amp * d_flt;
+                w_sum += flt; grad_w += d_flt;
+            }
+        }
+    }
+    if (w_sum > 0.0001f) {
+        float val = (sum / w_sum) * 0.5f + 0.5f;
+        float2 grad = 0.5f * (w_sum * grad_sum - sum * grad_w) / (w_sum * w_sum);
+        return (float4)(val, grad.x, grad.y, 0.0f);
+    }
+    return (float4)(0.5f, 0.0f, 0.0f, 0.0f);
+}
+
+static float4 sn_gabor_grad_wrap(float3 p, float3 dir, float freq, float aniso, float time_w, int is_2d, uint seed, int2 wrap_per) {
+    if (!is_2d || wrap_per.x <= 0 || wrap_per.y <= 0) {
+        return sn_gabor_grad(p, dir, freq, aniso, time_w, is_2d, seed);
+    }
+    int2 pi = convert_int2(floor(p.xy));
+    float2 pf = p.xy - convert_float2(pi);
+
+    float sum = 0.0f, total_w = 0.0f;
+    float2 grad_sum = (float2)(0.0f), grad_w = (float2)(0.0f);
+
+    float2 udir = dir.xy;
+    float dir_len = length(udir);
+    udir = (dir_len > 1e-5f) ? (udir / dir_len) : (float2)(1.0f, 0.0f);
+
+    float k_gauss = -SN_PI * aniso;
+    float k_wave  = SN_TAU * freq;
+
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            int2 offset_i = (int2)(x, y);
+            int2 cell_i = (int2)(sn_wrap_mod(pi.x + x, wrap_per.x), sn_wrap_mod(pi.y + y, wrap_per.y));
+
+            uint4 hu = sn_pcg4d(as_uint4((int4)(cell_i.x, cell_i.y, 0, 0)), seed);
+            float4 h = convert_float4(hu) * SN_INV_2POW32;
+
+            float2 d = pf - (convert_float2(offset_i) + h.xy);
+            float r2 = dot(d, d);
+            if (r2 < 1.0f) {
+                float gaussian = exp(k_gauss * r2);
+                float theta = k_wave * dot(d, udir) + h.w * SN_TAU + time_w;
+                float wave = cos(theta);
+                float swave = sin(theta);
+
+                float2 dg = (2.0f * k_gauss * gaussian) * d;
+                float2 dw = (-k_wave * swave) * udir;
+                sum += gaussian * wave; grad_sum += dg * wave + gaussian * dw;
+                total_w += gaussian; grad_w += dg;
+            }
+        }
+    }
+    if (total_w > 0.0001f) {
+        float val = (sum / total_w) * 0.5f + 0.5f;
+        float2 grad = 0.5f * (total_w * grad_sum - sum * grad_w) / (total_w * total_w);
+        return (float4)(val, grad.x, grad.y, 0.0f);
+    }
+    return (float4)(0.5f, 0.0f, 0.0f, 0.0f);
+}
+
+static float4 evaluate_soulnoise_ex(
+    int type,
+    float4 p,
+    float2 tile_uv,
+    int2 tile_per,
+    int use_tile2d,
+    float octaves_f,
+    float lacunarity,
+    float gain,
+    float3 sub_offset,
+    int metric,
+    float jitter,
+    float minkowski_p,
+    float self_warp,
+    float3 gabor_dir,
+    float gabor_aniso,
+    int voronoi_mode,
+    int is_2d,
+    uint seed,
+    float filter_width,
+    float* out_dw,
+    int* out_used_uv_space
+) {
+    *out_dw = 0.0f;
+    *out_used_uv_space = 0;
+
+    if (use_tile2d) {
+        if (type == 1) {
+            *out_used_uv_space = 1;
+            float2 p2 = tile_uv * convert_float2(tile_per);
+            float2 cell_p2 = (float2)((float)sn_wrap_mod((int)floor(p2.x), tile_per.x), (float)sn_wrap_mod((int)floor(p2.y), tile_per.y));
+            float v = sn_hash21_seed(cell_p2, seed);
+            float bw = clamp(max(filter_width, 0.02f), 0.005f, 0.25f);
+            float3 grad = (float3)(0.0f);
+            float2 pf = sn_fract2(p2);
+            float dx = min(pf.x, 1.0f - pf.x), dy = min(pf.y, 1.0f - pf.y);
+            float edge = min(dx, dy);
+            float bevel = smoothstep(bw, 0.0f, edge) * 0.5f;
+            float v_out = mix(v, 0.0f, bevel);
+            if (edge > 0.0f && edge < bw) {
+                float t = (bw - edge) / bw;
+                float d_v = -v * (-(6.0f * t * (1.0f - t)) / bw * 0.5f);
+                if (dx <= dy) grad.x = d_v * ((pf.x < 0.5f) ? 1.0f : -1.0f);
+                else          grad.y = d_v * ((pf.y < 0.5f) ? 1.0f : -1.0f);
+            }
+            grad.xy *= convert_float2(tile_per);
+            return (float4)(v_out, grad);
+        }
+        if (type == 2) {
+            *out_used_uv_space = 1;
+            float2 p2 = tile_uv * convert_float2(tile_per);
+            float2 cell_p2 = (float2)((float)sn_wrap_mod((int)floor(p2.x), tile_per.x), (float)sn_wrap_mod((int)floor(p2.y), tile_per.y));
+            float v_base = floor(sn_hash21_seed(cell_p2, seed) * 8.0f) / 8.0f;
+            float3 grad = (float3)(0.0f);
+            float2 pf = sn_fract2(p2);
+            float dx = min(pf.x, 1.0f - pf.x), dy = min(pf.y, 1.0f - pf.y);
+            float edge = min(dx, dy);
+            float bevel = smoothstep(0.08f, 0.0f, edge) * 0.5f;
+            float v = mix(v_base, 0.0f, bevel);
+            if (edge > 0.0f && edge < 0.08f) {
+                float t = (0.08f - edge) / 0.08f;
+                float d_v = -v_base * (-(6.0f * t * (1.0f - t)) / 0.08f * 0.5f);
+                if (dx <= dy) grad.x = d_v * ((pf.x < 0.5f) ? 1.0f : -1.0f);
+                else          grad.y = d_v * ((pf.y < 0.5f) ? 1.0f : -1.0f);
+            }
+            grad.xy *= convert_float2(tile_per);
+            return (float4)(v, grad);
+        }
+        if (type == 3) {
+            *out_used_uv_space = 1;
+            sn_worley_res w = sn_worley2D_ex_wrap(tile_uv * convert_float2(tile_per), p.w, metric, jitter, minkowski_p, seed, tile_per);
+            return (float4)(w.id, 0.0f, 0.0f, 0.0f);
+        }
+        if (type >= 24 && type <= 27) {
+            *out_used_uv_space = 1;
+            sn_worley_res w = sn_worley2D_ex_wrap(tile_uv * convert_float2(tile_per), p.w, metric, jitter, minkowski_p, seed, tile_per);
+            w.grad_f1.xy *= convert_float2(tile_per);
+            w.grad_f2.xy *= convert_float2(tile_per);
+            float v = 0.0f; float3 grad = (float3)(0.0f);
+            if (type == 24) {
+                if      (voronoi_mode == 0) { v = w.f1;        grad = w.grad_f1; }
+                else if (voronoi_mode == 1) { v = w.f2;        grad = w.grad_f2; }
+                else if (voronoi_mode == 2) { v = w.f2 - w.f1; grad = w.grad_f2 - w.grad_f1; }
+                else if (voronoi_mode == 3) { v = w.f1 + w.f2; grad = w.grad_f1 + w.grad_f2; }
+                else if (voronoi_mode == 4) { v = sn_smin_grad(w.f1, w.f2, 0.2f, w.grad_f1, w.grad_f2, &grad); }
+                else if (voronoi_mode == 5) { v = w.id;        grad = (float3)(0.0f); }
+                else                        { v = w.f1;        grad = w.grad_f1; }
+            } else if (type == 25) { v = w.f2;        grad = w.grad_f2; }
+            else if (type == 26)   { v = w.f2 - w.f1; grad = w.grad_f2 - w.grad_f1; }
+            else {
+                float diff = w.f2 - w.f1;
+                v = w.id * smoothstep(0.0f, 0.15f, diff);
+                if (diff > 0.0f && diff < 0.15f) {
+                    float t = diff / 0.15f;
+                    grad = (w.id * ((6.0f * t * (1.0f - t)) / 0.15f)) * (w.grad_f2 - w.grad_f1);
+                }
+            }
+            return (float4)(clamp(v, 0.0f, 1.0f), grad.x, grad.y, 0.0f);
+        }
+        if (type == 33) {
+            *out_used_uv_space = 1;
+            int2 gp = max(tile_per * 2, (int2)(1));
+            float4 g = sn_gabor_grad_wrap((float3)(tile_uv * convert_float2(gp), 0.0f), gabor_dir, 2.0f, max(gabor_aniso, 0.1f), p.w, 1, seed, gp);
+            return (float4)(g.x, g.y * (float)gp.x, g.z * (float)gp.y, 0.0f);
+        }
+        if (type == 17 || type == 21 || type == 23 || type == 28 || type == 29) {
+            *out_used_uv_space = 1;
+            int max_oct = clamp((int)ceil(octaves_f), 1, 16);
+            float last_w = sn_fract(octaves_f);
+            if (last_w < 1e-4f) last_w = 1.0f;
+            float sum = 0.0f, amp = 0.5f, max_amp = 0.0f, freq_scale = 1.0f;
+            float3 total_grad = (float3)(0.0f);
+            float2 cur_uv = tile_uv;
+            for (int i = 0; i < 16; i++) {
+                if (i >= max_oct) break;
+                float aa_w = (filter_width > 0.0f) ? smoothstep(0.5f, 0.125f, filter_width * freq_scale) : 1.0f;
+                if (aa_w <= 1e-4f) break;
+                float cur_amp = amp * ((i == max_oct - 1) ? last_w : 1.0f) * aa_w;
+                int2 oper = max(convert_int2(round(convert_float2(tile_per) * freq_scale)), (int2)(1));
+                float sig = 0.0f; float3 d_sig = (float3)(0.0f);
+                if (type == 29) {
+                    float4 sc = sn_sparse_conv4D_grad_wrap((float4)(cur_uv * convert_float2(oper), 0.0f, p.w), 1, seed + (uint)i * 37u, oper);
+                    sig = sc.x;
+                    d_sig = (float3)(sc.y * (float)oper.x / freq_scale, sc.z * (float)oper.y / freq_scale, 0.0f);
+                } else {
+                    float4 ng = sn_perlin4D_grad(p * freq_scale, seed);
+                    float2 warp_uv = (type == 17) ? (float2)(0.0f) : (ng.yz * (0.35f / convert_float2(oper)));
+                    sn_worley_res w = sn_worley2D_ex_wrap((cur_uv + warp_uv) * convert_float2(oper), p.w, (type == 17) ? 0 : metric, jitter, minkowski_p, seed + (uint)i * 29u, oper);
+                    w.grad_f1.xy *= convert_float2(oper) / freq_scale;
+                    w.grad_f2.xy *= convert_float2(oper) / freq_scale;
+                    if (type == 17) {
+                        sig = min(w.f1, fabs(ng.x));
+                        d_sig = (float3)(w.grad_f1.x, w.grad_f1.y, 0.0f);
+                    } else if (type == 23) {
+                        float d = clamp(1.0f - (w.f2 - w.f1), 0.0f, 1.0f);
+                        sig = d * d * d * d;
+                        d_sig = (-4.0f * d * d * d) * (w.grad_f2 - w.grad_f1);
+                    } else {
+                        sig = w.f2 - w.f1;
+                        d_sig = w.grad_f2 - w.grad_f1;
+                    }
+                }
+                sum += sig * cur_amp;
+                total_grad += d_sig * cur_amp * freq_scale;
+                max_amp += cur_amp;
+                cur_uv = sn_fract2(cur_uv + sub_offset.xy * 0.05f);
+                amp *= gain; freq_scale *= lacunarity;
+            }
+            float inv_max = 1.0f / max(max_amp, 1e-4f);
+            return (float4)(clamp((max_amp > 1e-4f) ? (sum * inv_max) : 0.0f, 0.0f, 1.0f), total_grad * inv_max);
+        }
+    }
+
+    // Track dN/dw for exact 4D torus Jacobian on Perlin-based patterns
+    if (use_tile2d && (type == 0 || type == 4)) {
+        float dw = 0.0f;
+        float4 p_eval = p;
+        if (type == 4) {
+            float3 d = sn_perlin4D_vec3(p + (float4)(4.2f, 1.3f, 8.7f, 0.0f), seed);
+            p_eval = p + (float4)(d, 0.0f);
+        }
+        float4 ng = sn_perlin4D_grad4(p_eval, seed, &dw);
+        *out_dw = dw * 0.5f;
+        return (float4)(ng.x * 0.5f + 0.5f, ng.yzw * 0.5f);
+    }
+
+    float4 ng = evaluate_soulnoise(
+        type, p, octaves_f, lacunarity, gain, sub_offset,
+        metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso,
+        voronoi_mode, is_2d, seed, filter_width
+    );
+    if (use_tile2d) {
+        // Central finite difference along 4th torus axis (w = r2 * sin(a2)) for exact dN/dv
+        const float eps_w = 0.01f;
+        float4 ng_p = evaluate_soulnoise(type, p + (float4)(0.0f, 0.0f, 0.0f, eps_w), octaves_f, lacunarity, gain, sub_offset, metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, is_2d, seed, filter_width);
+        float4 ng_m = evaluate_soulnoise(type, p - (float4)(0.0f, 0.0f, 0.0f, eps_w), octaves_f, lacunarity, gain, sub_offset, metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, is_2d, seed, filter_width);
+        *out_dw = (ng_p.x - ng_m.x) / (2.0f * eps_w);
+    }
+    return ng;
 }
 
 #endif // __SOULNOISE_CORE_H__

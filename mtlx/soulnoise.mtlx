@@ -63,11 +63,28 @@
     <input name="color1" type="color3" value="0.0, 0.0, 0.0" uiname="Color 1" uifolder="Color &amp; Output" />
     <input name="color2" type="color3" value="1.0, 1.0, 1.0" uiname="Color 2" uifolder="Color &amp; Output" />
 
-    <!-- 4 Synchronized Outputs -->
+    <!-- PBR Map Remapping -->
+    <input name="color_saturation" type="float" value="1.0" uiname="Color Saturation" uifolder="PBR Maps" />
+    <input name="color_brightness" type="float" value="1.0" uiname="Color Brightness" uifolder="PBR Maps" />
+    <input name="roughness_min" type="float" value="0.2" uiname="Roughness Min" uimin="0.0" uimax="1.0" uifolder="PBR Maps" />
+    <input name="roughness_max" type="float" value="0.85" uiname="Roughness Max" uimin="0.0" uimax="1.0" uifolder="PBR Maps" />
+    <input name="roughness_invert" type="boolean" value="false" uiname="Roughness Invert" uifolder="PBR Maps" />
+    <input name="metallic_min" type="float" value="0.0" uiname="Metallic Min" uimin="0.0" uimax="1.0" uifolder="PBR Maps" />
+    <input name="metallic_max" type="float" value="1.0" uiname="Metallic Max" uimin="0.0" uimax="1.0" uifolder="PBR Maps" />
+    <input name="metallic_invert" type="boolean" value="false" uiname="Metallic Invert" uifolder="PBR Maps" />
+    <input name="height_scale" type="float" value="1.0" uiname="Height Scale" uifolder="PBR Maps" />
+    <input name="height_bias" type="float" value="0.0" uiname="Height Bias" uifolder="PBR Maps" />
+    <input name="height_invert" type="boolean" value="false" uiname="Height Invert" uifolder="PBR Maps" />
+    <input name="flip_y" type="boolean" value="false" uiname="Flip Normal Y" uifolder="PBR Maps" />
+
+    <!-- 7 Synchronized PBR Outputs -->
     <output name="out_noise" type="float" />
     <output name="out_color" type="color3" />
     <output name="out_normal" type="vector3" />
     <output name="out_grad" type="vector3" />
+    <output name="out_roughness" type="float" />
+    <output name="out_metallic" type="float" />
+    <output name="out_height" type="float" />
   </nodedef>
 
   <!-- Karma CPU / OSL Implementation -->
@@ -285,9 +302,9 @@ sn_worley_res sn_worley2D_ex(vec2 p, float time_w, int metric, float jitter, flo
                 else              { dist = ad.y; grad2 = vec2(0.0, sgn.y); }
             } else {
                 float mp = max(minkowski_p, 0.1);
-                dist = pow(pow(ad.x, mp) + pow(ad.y, mp), 1.0 / mp);
+                dist = pow(max(pow(max(ad.x, 1e-6), mp) + pow(max(ad.y, 1e-6), mp), 1e-6), 1.0 / mp);
                 float inv_d = 1.0 / max(dist, 1e-5);
-                grad2 = vec2(pow(ad.x * inv_d, mp - 1.0) * sgn.x, pow(ad.y * inv_d, mp - 1.0) * sgn.y);
+                grad2 = vec2(pow(max(ad.x * inv_d, 1e-5), mp - 1.0) * sgn.x, pow(max(ad.y * inv_d, 1e-5), mp - 1.0) * sgn.y);
             }
 
             vec3 grad3 = vec3(grad2, 0.0);
@@ -350,12 +367,12 @@ sn_worley_res sn_worley4D_ex(vec4 p, int metric, float jitter, float minkowski_p
                     else                             { dist = ad.z; grad3 = vec3(0.0, 0.0, sgn.z); }
                 } else {
                     float mp = max(minkowski_p, 0.1);
-                    dist = pow(pow(ad.x, mp) + pow(ad.y, mp) + pow(ad.z, mp), 1.0 / mp);
+                    dist = pow(max(pow(max(ad.x, 1e-6), mp) + pow(max(ad.y, 1e-6), mp) + pow(max(ad.z, 1e-6), mp), 1e-6), 1.0 / mp);
                     float inv_d = 1.0 / max(dist, 1e-5);
                     grad3 = vec3(
-                        pow(ad.x * inv_d, mp - 1.0) * sgn.x,
-                        pow(ad.y * inv_d, mp - 1.0) * sgn.y,
-                        pow(ad.z * inv_d, mp - 1.0) * sgn.z
+                        pow(max(ad.x * inv_d, 1e-5), mp - 1.0) * sgn.x,
+                        pow(max(ad.y * inv_d, 1e-5), mp - 1.0) * sgn.y,
+                        pow(max(ad.z * inv_d, 1e-5), mp - 1.0) * sgn.z
                     );
                 }
 
@@ -843,7 +860,12 @@ void mx_soulnoise_eval(
     float low_clip, float high_clip, float soft_clip, float brightness, float contrast,
     float gamma, bool invert, bool do_abs, float cycle_waves, int range_mapping,
     float bump_amp, int color_mode, vec3 color1, vec3 color2,
-    out float out_noise, out vec3 out_color, out vec3 out_normal, out vec3 out_grad
+    float color_saturation, float color_brightness,
+    float roughness_min, float roughness_max, bool roughness_invert,
+    float metallic_min, float metallic_max, bool metallic_invert,
+    float height_scale, float height_bias, bool height_invert, bool flip_y,
+    out float out_noise, out vec3 out_color, out vec3 out_normal, out vec3 out_grad,
+    out float out_roughness, out float out_metallic, out float out_height
 ) {
     vec3 N_surf = normalize(in_normal);
     bool is_2d = (coord_space == 1);
@@ -895,8 +917,18 @@ void mx_soulnoise_eval(
         float r2 = (tp.y * scale) / SN_TAU;
         float a1 = texcoord.x * SN_TAU;
         float a2 = texcoord.y * SN_TAU;
-        vec4 p_torus = vec4(r1 * cos(a1), r1 * sin(a1), r2 * cos(a2), r2 * sin(a2) + time_w);
-        ng = evaluate_soulnoise_xpu(noise_type, p_torus, octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, false, u_seed, fw);
+        vec3 p_torus = vec3(r1 * cos(a1), r1 * sin(a1), r2 * cos(a2));
+        if (do_loop && loop_period > 0.001) {
+            float t0 = mod(time_w, loop_period);
+            if (t0 < 0.0) t0 += loop_period;
+            float t1 = t0 - loop_period;
+            float blend = 0.5 - 0.5 * cos((t0 / loop_period) * SN_TAU);
+            vec4 ng0 = evaluate_soulnoise_xpu(noise_type, vec4(p_torus, r2 * sin(a2) + t0), octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, false, u_seed, fw);
+            vec4 ng1 = evaluate_soulnoise_xpu(noise_type, vec4(p_torus, r2 * sin(a2) + t1), octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, false, u_seed, fw);
+            ng = mix(ng0, ng1, blend);
+        } else {
+            ng = evaluate_soulnoise_xpu(noise_type, vec4(p_torus, r2 * sin(a2) + time_w), octaves, lacunarity, gain, sub_offset, cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso, voronoi_mode, false, u_seed, fw);
+        }
     } else if (do_loop && loop_period > 0.001) {
         float t0 = mod(time_w, loop_period);
         if (t0 < 0.0) t0 += loop_period;
@@ -987,12 +1019,25 @@ void mx_soulnoise_eval(
     val *= mask;
     grad *= (d_post * mask);
 
-    out_noise = val;
-    out_color = mix(color1, color2, clamp(val, 0.0, 1.0));
-    out_grad = grad;
+    float t01 = clamp(val, 0.0, 1.0);
+    vec3 c_mix = mix(color1, color2, t01);
+    float luma = dot(c_mix, vec3(0.2126, 0.7152, 0.0722));
+    c_mix = max(mix(vec3(luma), c_mix, max(color_saturation, 0.0)) * max(color_brightness, 0.0), vec3(0.0));
 
+    float r01 = roughness_invert ? (1.0 - t01) : t01;
+    float m01 = metallic_invert ? (1.0 - t01) : t01;
+    float h0 = height_invert ? (1.0 - val) : val;
+
+    out_noise = val;
+    out_color = c_mix;
+    out_grad = grad;
+    out_roughness = clamp(mix(roughness_min, roughness_max, r01), 0.0, 1.0);
+    out_metallic = clamp(mix(metallic_min, metallic_max, m01), 0.0, 1.0);
+    out_height = h0 * height_scale + height_bias;
+
+    float n_gain = bump_amp * height_scale * (height_invert ? -1.0 : 1.0);
     vec3 grad_tangent = grad - N_surf * dot(N_surf, grad);
-    out_normal = normalize(N_surf - bump_amp * grad_tangent);
+    out_normal = normalize(N_surf - n_gain * grad_tangent);
 }
     ]]></sourcecode>
   </implementation>

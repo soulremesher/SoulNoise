@@ -115,6 +115,9 @@ __kernel void cop_soulnoise_kernel(
     __write_only image2d_t out_color_img,  // Output 2: RGBA color
     __write_only image2d_t out_normal_img, // Output 3: Tangent-space normal
     __write_only image2d_t out_grad_img,   // Output 4: Raw analytical gradient / curl
+    __write_only image2d_t out_roughness_img, // Output 5: Mono roughness
+    __write_only image2d_t out_metallic_img,  // Output 6: Mono metallic
+    __write_only image2d_t out_height_img,    // Output 7: Mono height
 
     // Connection Flags
     int pos_bound,
@@ -166,7 +169,22 @@ __kernel void cop_soulnoise_kernel(
     int   range_mapping,
     float bump_amp,
     float4 color1,
-    float4 color2
+    float4 color2,
+
+    // PBR Map Remapping Parameters
+    float color_saturation,
+    float color_brightness,
+    float roughness_min,
+    float roughness_max,
+    int   roughness_invert,
+    float metallic_min,
+    float metallic_max,
+    int   metallic_invert,
+    float height_scale,
+    float height_bias,
+    int   height_invert,
+    int   flip_y,
+    int   normal_encoded
 ) {
     int ix = get_global_id(0);
     int iy = get_global_id(1);
@@ -232,39 +250,59 @@ __kernel void cop_soulnoise_kernel(
         fw = (max(freq_scale3.x / (float)width, freq_scale3.y / (float)height)) * anti_alias;
     }
 
-    // 4. Time & Noise Evaluation
+    // 4. Time & Noise Evaluation (supports circular loop across all spaces including 4D Torus)
     float time_w = phase + sim_time * anim_speed;
     float4 ng = (float4)(0.0f);
+    float ng_dw = 0.0f;
+    int used_uv_space = 0;
 
-    if (coord_space == 3) { // 4D Torus Tileable
-        float2 tp = max(tile_period, (float2)(1.0f));
-        float r1 = (tp.x * scale) / SN_TAU;
-        float r2 = (tp.y * scale) / SN_TAU;
-        float a1 = uv.x * SN_TAU;
-        float a2 = uv.y * SN_TAU;
-        float4 p_torus = (float4)(r1 * cos(a1), r1 * sin(a1), r2 * cos(a2), r2 * sin(a2) + time_w);
-        ng = evaluate_soulnoise(
-            noise_type, p_torus, octaves, lacunarity, gain, sub_offset,
-            cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso,
-            voronoi_mode, 0, seed, fw
-        );
-    } else if (do_loop != 0 && loop_period > 0.001f) { // Circular Time Loop
+    int use_tile2d = (coord_space == 3);
+    float2 tp = max(tile_period, (float2)(1.0f));
+    int2 tile_per = (int2)(clamp((int)round(tp.x * scale * 0.5f), 1, 256), clamp((int)round(tp.y * scale * 0.5f), 1, 256));
+    float2 tile_uv = sn_fract2(uv + offset.xy * 0.1f);
+    float r1 = (tp.x * scale) / SN_TAU;
+    float r2 = (tp.y * scale) / SN_TAU;
+    float a1 = tile_uv.x * SN_TAU;
+    float a2 = tile_uv.y * SN_TAU;
+
+    if (do_loop != 0 && loop_period > 0.001f) { // Circular Time Loop (including 4D Torus)
         float t0 = fmod(time_w, loop_period);
         if (t0 < 0.0f) t0 += loop_period;
         float t1 = t0 - loop_period;
         float blend = 0.5f - 0.5f * cos((t0 / loop_period) * SN_TAU);
 
-        float4 ng0 = evaluate_soulnoise(
-            noise_type, (float4)(P_trans, t0), octaves, lacunarity, gain, sub_offset,
+        float dw0 = 0.0f, dw1 = 0.0f;
+        int u0 = 0, u1 = 0;
+        float4 p0 = use_tile2d
+            ? (float4)(r1 * cos(a1), r1 * sin(a1), r2 * cos(a2), r2 * sin(a2) + t0)
+            : (float4)(P_trans, t0);
+        float4 p1 = use_tile2d
+            ? (float4)(r1 * cos(a1), r1 * sin(a1), r2 * cos(a2), r2 * sin(a2) + t1)
+            : (float4)(P_trans, t1);
+
+        float4 ng0 = evaluate_soulnoise_ex(
+            noise_type, p0, tile_uv, tile_per, use_tile2d,
+            octaves, lacunarity, gain, sub_offset,
             cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso,
-            voronoi_mode, is_2d, seed, fw
+            voronoi_mode, use_tile2d ? 0 : is_2d, seed, fw, &dw0, &u0
         );
-        float4 ng1 = evaluate_soulnoise(
-            noise_type, (float4)(P_trans, t1), octaves, lacunarity, gain, sub_offset,
+        float4 ng1 = evaluate_soulnoise_ex(
+            noise_type, p1, tile_uv, tile_per, use_tile2d,
+            octaves, lacunarity, gain, sub_offset,
             cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso,
-            voronoi_mode, is_2d, seed, fw
+            voronoi_mode, use_tile2d ? 0 : is_2d, seed, fw, &dw1, &u1
         );
         ng = mix(ng0, ng1, blend);
+        ng_dw = mix(dw0, dw1, blend);
+        used_uv_space = u0;
+    } else if (use_tile2d) {
+        float4 p_torus = (float4)(r1 * cos(a1), r1 * sin(a1), r2 * cos(a2), r2 * sin(a2) + time_w);
+        ng = evaluate_soulnoise_ex(
+            noise_type, p_torus, tile_uv, tile_per, 1,
+            octaves, lacunarity, gain, sub_offset,
+            cell_metric, jitter, minkowski_p, self_warp, gabor_dir, gabor_aniso,
+            voronoi_mode, 0, seed, fw, &ng_dw, &used_uv_space
+        );
     } else {
         ng = evaluate_soulnoise(
             noise_type, (float4)(P_trans, time_w), octaves, lacunarity, gain, sub_offset,
@@ -275,6 +313,13 @@ __kernel void cop_soulnoise_kernel(
 
     float val = ng.x;
     float3 grad = ng.yzw;
+
+    // Exact 4D torus Jacobian -> seamless 2D UV gradient (dN/du, dN/dv, 0)
+    if (use_tile2d && !used_uv_space) {
+        float du = (tp.x * scale) * (-sin(a1) * grad.x + cos(a1) * grad.y);
+        float dv = (tp.y * scale) * (-sin(a2) * grad.z + cos(a2) * ng_dw);
+        grad = (float3)(du, dv, 0.0f);
+    }
 
     // 5. Maxon Post-Processing & Chain-Rule Derivative Propagation
     float d_post = 1.0f;
@@ -351,18 +396,33 @@ __kernel void cop_soulnoise_kernel(
     grad *= (d_post * mask_val);
 
     // 6. Tangent-Space Normal Map Projection (Seamless Across Rotated UV Islands)
-    float3 out_norm = (float3)(0.0f, 0.0f, 1.0f);
-    if (has_tangent_frame) {
-        float2 uv_grad = (float2)(dot(grad, T), dot(grad, B));
-        out_norm = normalize((float3)(-uv_grad.x * bump_amp, -uv_grad.y * bump_amp, 1.0f));
-    } else {
-        out_norm = normalize((float3)(-grad.x * bump_amp, -grad.y * bump_amp, 1.0f));
-    }
-    float3 encoded_norm = out_norm * 0.5f + 0.5f;
+    float n_gain = bump_amp * height_scale * (height_invert != 0 ? -1.0f : 1.0f);
+    float2 uv_grad = has_tangent_frame ? (float2)(dot(grad, T), dot(grad, B)) : grad.xy;
+    uv_grad *= n_gain;
+    if (flip_y != 0) uv_grad.y = -uv_grad.y;
+    float3 out_norm = normalize((float3)(-uv_grad.x, -uv_grad.y, 1.0f));
+    float3 encoded_norm = (normal_encoded != 0) ? (out_norm * 0.5f + 0.5f) : out_norm;
 
-    // 7. Write 4 Synchronized Outputs
-    write_imagef(out_noise_img,  (int2)(ix, iy), (float4)(val, val, val, 1.0f));
-    write_imagef(out_color_img,  (int2)(ix, iy), mix(color1, color2, clamp(val, 0.0f, 1.0f)));
-    write_imagef(out_normal_img, (int2)(ix, iy), (float4)(encoded_norm, 1.0f));
-    write_imagef(out_grad_img,   (int2)(ix, iy), (float4)(grad, 1.0f));
+    // 7. Compute Synchronized PBR Channels & Write All 7 Outputs
+    float t01 = clamp(val, 0.0f, 1.0f);
+    float4 c_mix = mix(color1, color2, t01);
+    float luma = dot(c_mix.xyz, (float3)(0.2126f, 0.7152f, 0.0722f));
+    c_mix.xyz = max(mix((float3)(luma), c_mix.xyz, max(color_saturation, 0.0f)) * max(color_brightness, 0.0f), (float3)(0.0f));
+
+    float r01 = (roughness_invert != 0) ? (1.0f - t01) : t01;
+    float rough_val = clamp(mix(roughness_min, roughness_max, r01), 0.0f, 1.0f);
+
+    float m01 = (metallic_invert != 0) ? (1.0f - t01) : t01;
+    float metal_val = clamp(mix(metallic_min, metallic_max, m01), 0.0f, 1.0f);
+
+    float h0 = (height_invert != 0) ? (1.0f - val) : val;
+    float hgt_val = h0 * height_scale + height_bias;
+
+    write_imagef(out_noise_img,     (int2)(ix, iy), (float4)(val, val, val, 1.0f));
+    write_imagef(out_color_img,     (int2)(ix, iy), c_mix);
+    write_imagef(out_normal_img,    (int2)(ix, iy), (float4)(encoded_norm, 1.0f));
+    write_imagef(out_grad_img,      (int2)(ix, iy), (float4)(grad, 1.0f));
+    write_imagef(out_roughness_img, (int2)(ix, iy), (float4)(rough_val, rough_val, rough_val, 1.0f));
+    write_imagef(out_metallic_img,  (int2)(ix, iy), (float4)(metal_val, metal_val, metal_val, 1.0f));
+    write_imagef(out_height_img,    (int2)(ix, iy), (float4)(hgt_val, hgt_val, hgt_val, 1.0f));
 }

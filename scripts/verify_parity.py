@@ -237,7 +237,7 @@ def verify_static_parity():
             raise AssertionError(f"[mtlx] Input '{gname}' must have defaultgeomprop='{gprop}'")
 
     mtlx_outputs = {out.attrib["name"]: out.attrib["type"] for out in nodedef.findall("output")}
-    for req_out in ("out_noise", "out_color", "out_normal", "out_grad"):
+    for req_out in ("out_noise", "out_color", "out_normal", "out_grad", "out_roughness", "out_metallic", "out_height"):
         if req_out not in mtlx_outputs:
             raise AssertionError(f"[mtlx] Missing output '{req_out}'")
 

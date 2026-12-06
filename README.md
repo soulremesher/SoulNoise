@@ -11,8 +11,10 @@ Instead of chaining separate nodes for coordinate projection, domain warping, fr
 
 - **Bitwise Integer PCG2D / PCG3D / PCG4D Hashing:** Replaces floating-point `fract(dot())` polynomial hashes with deterministic 32-bit bitwise PCG hashing (`uint` in OpenCL/GLSL; masked-shift `int32` parity in VEX/OSL). Eliminates mantissa quantization at large world coordinates (`|P| > 10,000`) and guarantees identical feature placement across CPU and GPU.
 - **True Chain-Rule Analytical Derivatives:** Every fractal shaping branch (`Turbulence`, `Blistered`, `Ridged`, `Ober`, `Buya`, `Luka`, `StuPl`, `Hama`, `Pezo`, `Poxo`, `Electric`, `Dents`), Worley metric (`L2`, `L2^2`, `L1`, `Chebyshev`, `Minkowski`), `Gabor`, `Sparse Convolution`, `Box`/`Mod` micro-bevels, and Maxon post-processing stage (`do_abs`, `cycle_waves`, `invert`, `low_clip`/`high_clip`, `soft_clip`, `contrast`, `gamma`, `range_mapping`) propagates exact analytical derivatives into `out_grad` and `out_normal`.
-- **Smooth $C^\infty$ Orbital Worley 4D:** Replaces linear `w_fract` interpolation with single-hash harmonic orbital trajectories, eliminating 1-second velocity pops across integer time boundaries.
+- **Smooth $C^\infty$ Orbital Worley 4D & Safe Minkowski Derivatives:** Replaces linear `w_fract` interpolation with single-hash harmonic orbital trajectories (eliminating 1-second velocity pops across integer time boundaries) and guards Minkowski gradient bases against zero-distance singularities when `minkowski_p < 1.0`.
 - **Isotropic 3D `Gaseous` Curl & 3D Axis Parity:** Eliminates Z-axis singularities in `Gaseous` (`32`), `Mod Noise` (`02`), `Nutous` (`18`), and `Zada` (`22`).
+- **Seamless 2D Tileability & Exact 4D Torus Normals:** Supports circular `do_loop` inside `4D Torus` mode across all backends, projects 4D torus derivatives `(gx, gy, gz, gw)` through the exact torus Jacobian to `(dN/du, dN/dv)` for undistorted COP normal maps, and wraps Cellular/Voronoi, Box, Mod, Gabor, and Sparse Convolution patterns with integer modulo cell periodicity.
+- **Synchronized 7-Channel PBR Output Stack:** Outputs `out_noise`, `out_color` (with saturation & brightness), height-synchronized `out_normal`, `out_grad`, `out_roughness`, `out_metallic`, and `out_height` coherently across Copernicus, SOPs (`sn_eval_pbr_maps`), and MaterialX / OSL.
 - **Spectral Filter-Width Anti-Aliasing:** Smoothly attenuates octaves via `smoothstep(0.5, 0.125, filter_width * freq_scale)` and early-exits at the Nyquist limit to prevent sub-pixel buzzing and horizon shimmering.
 
 ---
@@ -60,19 +62,19 @@ SoulNoise/
 ## **3. Context Guides**
 
 ### **A. Copernicus (`Cop/soulnoise::1.0`)**
-- **4 Synchronized Outputs:** `noise` (Mono float), `color` (RGBA via Two-Color Blend or Custom Color Ramp), `normal` (tangent-space normal map), and `grad` (raw analytical 3D gradient / curl vector).
+- **7 Synchronized PBR Outputs:** `noise` (Mono float), `color` (RGBA via Two-Color Blend or Custom Color Ramp with saturation/brightness), `normal` (tangent-space normal map synced to `height_scale`, `height_invert`, `flip_y`, `normal_encoded`), `grad` (raw analytical 3D gradient / curl vector), `roughness` (Mono remap), `metallic` (Mono remap), and `height` (Mono `height_scale`/`height_bias`).
 - **4 Optional Inputs:** `pos` (3D World/Rest Position or custom UV), `warp` (3D vector flow map), `mask` (scalar multiplier), and `size_ref` (canvas resolution reference).
-- **Seam-Free 3D UV Projection:** Reads `@pos` and `@warp` with exact integer pixel indexing (`CLK_FILTER_NEAREST`), coverage unpremultiplication, 3×3 UV gutter fallback, seam-safe `filter_width`, and orthonormal `(T, B, N_surf)` tangent-space normal projection across arbitrarily rotated UV islands.
+- **Seam-Free 3D UV & 2D Torus Projection:** Reads `@pos` and `@warp` with exact integer pixel indexing (`CLK_FILTER_NEAREST`), coverage unpremultiplication, 3×3 UV gutter fallback, seam-safe `filter_width`, orthonormal `(T, B, N_surf)` tangent-space normal projection across arbitrarily rotated UV islands, and exact 4D torus Jacobian normals + periodic cellular/Gabor/sparse tiling in `coord_space = 3`.
 
 ### **B. Geometry SOPs (`Sop/soulnoise::1.0`)**
-- **SIMD VEX Execution:** Evaluates directly on point/vertex attributes (`f@soulnoise`, optional `v@soulnoise_grad`, optional `i@soulnoise_id`) as well as Volumes / VDBs / HeightFields.
+- **SIMD VEX Execution:** Evaluates directly on point/vertex attributes (`f@soulnoise`, optional `v@soulnoise_grad`, optional `i@soulnoise_id`) as well as Volumes / VDBs / HeightFields, with `sn_eval_pbr_maps()` and `sn_wrap_mod()` helpers for synchronized PBR channel generation.
 - **Coordinate Spaces:** `Auto`, `3D Surface Position`, `3D Rest Primvar` (with **Dual-Rest** `rest` + `rest2` blending via `rest_ratio`), `2D UV Space`, `4D Torus Projection` (tileable), `Triplanar Projection` (with `blend_sharpness`), and `Custom Vector`.
 - **Stacking Operations:** `Set`, `Add`, `Multiply`, `Min`, or `Max`.
 
 ### **C. MaterialX & Karma CPU / XPU (`Vop/mtlx_soulnoise::1.0`)**
 - **Native Geometry Bindings:** Uses MaterialX `defaultgeomprop` inputs (`position` → `Pworld`, `in_normal` → `Nworld`, `texcoord` → `UV0`, `rest` → `rest`, `rest2` → `rest2`) with zero dynamic `string` primvar lookups for full Karma XPU GPU compatibility.
-- **Analytical Tangent-Frame Bump Normals:** Computes `out_normal` directly from `in_normal` and `out_grad` (`normalize(N_surf - bump_amp * (grad - N_surf * dot(N_surf, grad)))`) without `calculatenormal()`.
-- **4 Synchronized Outputs:** `out_noise` (`float`), `out_color` (`color3`), `out_normal` (`vector3`), `out_grad` (`vector3`).
+- **Analytical Tangent-Frame Bump Normals:** Computes `out_normal` directly from `in_normal` and `out_grad` scaled by `bump_amp * height_scale * (height_invert ? -1 : 1)` (`normalize(N_surf - n_gain * (grad - N_surf * dot(N_surf, grad)))`) without `calculatenormal()`.
+- **7 Synchronized PBR Outputs:** `out_noise` (`float`), `out_color` (`color3`), `out_normal` (`vector3`), `out_grad` (`vector3`), `out_roughness` (`float`), `out_metallic` (`float`), and `out_height` (`float`).
 
 ---
 
